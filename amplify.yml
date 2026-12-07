@@ -8,6 +8,7 @@ applications:
             - npm ci
         build:
           commands:
+            - env | grep -E '^(NEWS_API_BASE_URL|NEXT_PUBLIC_API_BASE_URL|REVALIDATE_SECRET)=' >> .env.production
             - npm run build
       artifacts:
         baseDirectory: .next

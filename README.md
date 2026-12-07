@@ -1,6 +1,40 @@
 # World News Digest
 This web service periodically collects articles from major global news sites and displays them. For each article, you can trigger an on-demand summary, which is generated in Japanese.
 
+## Low-cost public deployment
+
+The production example uses a private S3 bucket and CloudFront's HTTPS domain for the frontend. It does not require Amplify, GitHub authentication, a custom domain, or Cloudflare credentials. Article ingestion does not call a paid model; Japanese summaries use Amazon Nova Micro only when requested and are cached for 12 hours. Generation attempts are capped at 100 per UTC day across the site (resets at 09:00 Japan time). No automatic headline translation is requested during ingestion. AWS usage charges still apply.
+
+```bash
+# From the repository root
+python3 -m pip install -r backend/requirements-dev.txt
+python3 backend/package_lambdas.py
+python3 -m pytest backend/tests -q
+npm ci --prefix frontend
+npm test --prefix frontend
+npm run build:static --prefix frontend
+
+cd infra/terraform/stacks/pipeline
+cp prod.example.tfvars prod.tfvars
+# Set aws_account_id in prod.tfvars to your AWS account ID.
+terraform init
+terraform workspace select -or-create prod
+terraform plan -var-file=prod.tfvars -out=prod.tfplan
+terraform apply prod.tfplan
+
+aws s3 sync ../../../../dist/frontend/ "s3://$(terraform output -raw static_frontend_bucket)/" --delete
+aws cloudfront create-invalidation \
+  --distribution-id "$(terraform output -raw static_frontend_distribution_id)" \
+  --paths '/*'
+terraform output -raw static_frontend_url
+
+# After the first scheduled ingestion completes, run the API integration tests.
+TEST_CONTENT_API_URL="$(terraform output -raw content_api_url)" \
+  npm test --prefix ../../../../frontend
+```
+
+Keep the production Terraform state and configuration backed up securely; state files and credentials are intentionally ignored by Git. Do not reuse a saved plan after rebuilding Lambda ZIPs; generate a new plan so the package hashes match the deployed code. The standard `npm run build` still builds the SSR app, while `build:static` builds an isolated copy and writes the deployable site to `dist/frontend`.
+
 ## Sources (Polling Interval)
 - BBC World News (every hour)
 - NHK News (every 2 hours)

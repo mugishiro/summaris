@@ -45,9 +45,8 @@ function getConfiguredSecret(): string | null {
 function isAuthorised(req: NextRequest, body: RevalidatePayload): boolean {
   const configuredSecret = getConfiguredSecret();
 
-  // Allow bypass when no secret configured (e.g., local dev)
   if (!configuredSecret) {
-    return true;
+    return process.env.NODE_ENV === 'development';
   }
 
   const headerSecret = req.headers.get(HEADER_TOKEN);
@@ -87,7 +86,7 @@ function resolveClientKey(req: NextRequest) {
   if (realIp) {
     return realIp.trim();
   }
-  return req.ip ?? 'unknown';
+  return 'unknown';
 }
 
 function checkRateLimit(key: string): boolean {

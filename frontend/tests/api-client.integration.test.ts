@@ -1,8 +1,6 @@
 import { beforeAll, describe, expect, test } from 'vitest';
 
-const API_URL =
-  process.env.TEST_CONTENT_API_URL ??
-  'https://4beowhel9h.execute-api.ap-northeast-1.amazonaws.com/dev/';
+const API_URL = process.env.TEST_CONTENT_API_URL;
 
 let fetchClusterSummariesStrict: typeof import('../lib/api-client').fetchClusterSummariesStrict;
 let fetchClusterById: typeof import('../lib/api-client').fetchClusterById;
@@ -15,7 +13,7 @@ beforeAll(async () => {
   fetchClusterById = client.fetchClusterById;
 });
 
-describe('api-client integration', () => {
+describe.skipIf(!API_URL)('api-client integration', () => {
   test('fetchClusterSummariesStrict returns clusters from API', async () => {
     const clusters = await fetchClusterSummariesStrict();
     expect(Array.isArray(clusters)).toBe(true);

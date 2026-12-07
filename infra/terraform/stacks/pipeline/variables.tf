@@ -103,6 +103,10 @@ variable "scheduler_sources" {
     endpoint = optional(object({
       url = string
     }))
+    settings = optional(object({
+      threshold_seconds = optional(number)
+      force_fetch       = optional(bool)
+    }))
   }))
   default = []
 }
@@ -260,6 +264,16 @@ variable "summarizer_provider" {
   default     = "cloudflare"
 }
 
+variable "max_daily_summaries" {
+  description = "Global paid summary generation attempts per UTC day; zero disables the cap"
+  type        = number
+  default     = 0
+  validation {
+    condition     = var.max_daily_summaries >= 0 && floor(var.max_daily_summaries) == var.max_daily_summaries
+    error_message = "max_daily_summaries must be a non-negative integer."
+  }
+}
+
 variable "cloudflare_account_id" {
   description = "Cloudflare account ID used for Workers AI"
   type        = string
@@ -344,6 +358,24 @@ variable "enable_frontend_hosting" {
   default     = false
 }
 
+variable "enable_static_frontend" {
+  description = "Host a static frontend on private S3 and CloudFront without Amplify or a custom domain"
+  type        = bool
+  default     = false
+}
+
+variable "enable_monitoring" {
+  description = "Create optional CloudWatch dashboards and metric alarms"
+  type        = bool
+  default     = true
+}
+
+variable "enable_table_point_in_time_recovery" {
+  description = "Enable paid point-in-time recovery for the ephemeral article and source tables"
+  type        = bool
+  default     = true
+}
+
 variable "frontend_branch_name" {
   description = "Amplify branch name used for frontend deployments"
   type        = string
@@ -409,6 +441,12 @@ variable "frontend_custom_domain_name" {
   description = "Custom domain to associate with the Amplify frontend (e.g., example.com). Leave empty to skip."
   type        = string
   default     = ""
+}
+
+variable "create_frontend_dns_zone" {
+  description = "Create the public DNS zone when it does not already exist; update registrar nameservers after creation."
+  type        = bool
+  default     = false
 }
 
 variable "frontend_custom_domain_certificate_arn" {

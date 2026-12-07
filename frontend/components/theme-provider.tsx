@@ -27,7 +27,13 @@ function getPreferredTheme(): Theme {
 }
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [theme, setThemeState] = useState<Theme>(() => getPreferredTheme());
+  const [theme, setThemeState] = useState<Theme>('dark');
+  const [hasMounted, setHasMounted] = useState(false);
+
+  useEffect(() => {
+    setThemeState(getPreferredTheme());
+    setHasMounted(true);
+  }, []);
 
   useEffect(() => {
     const media = window.matchMedia(DARK_MEDIA_QUERY);
@@ -42,7 +48,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (typeof document === 'undefined') {
+    if (!hasMounted) {
       return;
     }
     const root = document.documentElement;
@@ -52,7 +58,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       root.classList.remove('dark');
     }
     window.localStorage.setItem(STORAGE_KEY, theme);
-  }, [theme]);
+  }, [theme, hasMounted]);
 
   const setTheme = useCallback((next: Theme) => {
     setThemeState(next);

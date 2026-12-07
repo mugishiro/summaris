@@ -10,7 +10,8 @@ async function callContentApi(path: string, init: RequestInit) {
     return NextResponse.json({ message: 'Content API is not configured.' }, { status: 500 });
   }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const base = API_BASE_URL.replace(/\/+$/, '');
+  const response = await fetch(`${base}${path}`, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -32,13 +33,15 @@ async function callContentApi(path: string, init: RequestInit) {
   return NextResponse.json(body, { status: response.status });
 }
 
-export async function POST(_request: NextRequest, { params }: { params: { id: string } }) {
-  const path = `/clusters/${encodeURIComponent(params.id)}/summaries`;
+export async function POST(_request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const path = `/clusters/${encodeURIComponent(id)}/summaries`;
   return callContentApi(path, { method: 'POST' });
 }
 
-export async function GET(_request: NextRequest, { params }: { params: { id: string } }) {
-  const cluster = await fetchClusterByIdFresh(params.id);
+export async function GET(_request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const cluster = await fetchClusterByIdFresh(id);
   if (!cluster) {
     return NextResponse.json({ message: 'Cluster not found' }, { status: 404 });
   }

@@ -7,6 +7,49 @@ from botocore.exceptions import ClientError
 from backend.lambdas.summarizer import handler as summarizer  # noqa: E402
 
 
+def test_default_prompt_preserves_article_and_guardrails(monkeypatch):
+    monkeypatch.setattr(summarizer, "SECRET_NAME", "")
+    prompt = summarizer.build_prompt(summarizer.load_prompt(), "確認する記事の本文")
+    assert "確認する記事の本文" in prompt.user
+    assert summarizer.GUARDRAIL_PROMPT in prompt.user
+    assert "Japanese" in prompt.system
+
+
+def test_nova_converse_response_can_be_parsed(monkeypatch):
+    class Client:
+        def converse(self, **kwargs):
+            assert kwargs["modelId"] == "apac.amazon.nova-micro-v1:0"
+            assert kwargs["messages"][0]["content"][0]["text"] == "article"
+            return {"output": {"message": {"content": [{"text": '{"summary_long":"日本語の要約"}'}]}}}
+
+    monkeypatch.setattr(summarizer, "bedrock", Client())
+    monkeypatch.setattr(summarizer, "BEDROCK_MODEL_ID", "apac.amazon.nova-micro-v1:0")
+    response = summarizer.call_bedrock(summarizer.PromptPayload(system="instructions", user="article"))
+    assert summarizer.parse_bedrock_response(response)["summary_long"] == "日本語の要約"
+
+
+def test_daily_limit_fails_before_calling_model(monkeypatch):
+    class Table:
+        def update_item(self, **kwargs):
+            assert kwargs["ExpressionAttributeValues"][":limit"] == 100
+            assert kwargs["Key"]["pk"] == "USAGE#SUMMARIES"
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+
+    class Resource:
+        def Table(self, name):
+            assert name == "usage-table"
+            return Table()
+
+    monkeypatch.setattr(summarizer, "MAX_DAILY_SUMMARIES", 100)
+    monkeypatch.setattr(summarizer, "USAGE_TABLE_NAME", "usage-table")
+    monkeypatch.setattr(summarizer, "SECRET_NAME", "")
+    monkeypatch.setattr(summarizer.boto3, "resource", lambda *args, **kwargs: Resource())
+    monkeypatch.setattr(summarizer, "call_bedrock", lambda *args: pytest.fail("Paid model must not be called"))
+    monkeypatch.setattr(summarizer, "call_cloudflare", lambda *args: pytest.fail("Paid model must not be called"))
+    with pytest.raises(summarizer.ExternalServiceError, match="本日の要約生成の上限"):
+        summarizer.handle({"article_body": "記事本文", "generate_detailed_summary": True}, None)
+
+
 def test_build_prompt_includes_article_and_guidance():
     config = summarizer.PromptConfig(
         system="system prompt",

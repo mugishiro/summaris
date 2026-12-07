@@ -67,3 +67,8 @@ output "frontend_amplify_branch_domain" {
   value       = var.enable_frontend_hosting ? "${var.frontend_branch_name}.${aws_amplify_app.frontend[0].default_domain}" : null
   description = "Computed domain for the configured Amplify branch on Amplify's default domain"
 }
+
+output "frontend_domain_nameservers" {
+  value       = try(aws_route53_zone.frontend_custom_domain[0].name_servers, null)
+  description = "Nameservers to configure at the domain registrar when creating a DNS zone"
+}

@@ -34,6 +34,18 @@ locals {
     var.alarm_sns_topic_name != null && trimspace(var.alarm_sns_topic_name) != ""
   ) ? trimspace(var.alarm_sns_topic_name) : "${local.project_prefix}-alerts"
   custom_domain_name = trimspace(var.frontend_custom_domain_name)
+  lambda_packages = {
+    for name, package in {
+      collector    = var.collector_package
+      preprocessor = var.preprocessor_package
+      summarizer   = var.summarizer_package
+      postprocess  = var.postprocess_package
+      checker      = var.checker_package
+      dispatcher   = var.dispatcher_package
+      queue_worker = var.queue_worker_package
+      content_api  = var.content_api_package
+    } : name => coalesce(package, "${path.module}/../../../../dist/${name}.zip")
+  }
 }
 
 data "aws_partition" "current" {}
@@ -79,7 +91,7 @@ module "summary_table" {
     }
   ]
 
-  point_in_time_recovery_enabled = true
+  point_in_time_recovery_enabled = var.enable_table_point_in_time_recovery
 
   tags = merge(var.default_tags, {
     Name        = "${local.project_prefix}-summary"
@@ -107,7 +119,7 @@ module "source_status_table" {
     }
   ]
 
-  point_in_time_recovery_enabled = true
+  point_in_time_recovery_enabled = var.enable_table_point_in_time_recovery
 
   tags = merge(var.default_tags, {
     Name        = "${local.project_prefix}-source-status"
@@ -122,7 +134,7 @@ module "raw_archive_bucket" {
   force_destroy        = true
   enable_versioning    = true
   enable_encryption    = true
-  enable_public_block  = false
+  enable_public_block  = true
   encryption_algorithm = "AES256"
 
   tags = merge(var.default_tags, {
@@ -294,6 +306,7 @@ data "aws_iam_policy_document" "lambda_inline" {
     effect = "Allow"
     actions = [
       "dynamodb:GetItem",
+      "dynamodb:UpdateItem",
       "dynamodb:PutItem"
     ]
     resources = [module.source_status_table.arn]
@@ -380,8 +393,8 @@ module "lambda_collector" {
   role_arn         = aws_iam_role.lambda[0].arn
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
-  filename         = var.collector_package
-  source_code_hash = var.collector_package != null ? filebase64sha256(var.collector_package) : null
+  filename         = local.lambda_packages.collector
+  source_code_hash = filebase64sha256(local.lambda_packages.collector)
   timeout          = 20
 
   tags = merge(var.default_tags, { Service = "collector" })
@@ -395,8 +408,8 @@ module "lambda_preprocessor" {
   role_arn         = aws_iam_role.lambda[0].arn
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
-  filename         = var.preprocessor_package
-  source_code_hash = var.preprocessor_package != null ? filebase64sha256(var.preprocessor_package) : null
+  filename         = local.lambda_packages.preprocessor
+  source_code_hash = filebase64sha256(local.lambda_packages.preprocessor)
   timeout          = 240
 
   environment = {
@@ -416,8 +429,8 @@ module "lambda_summarizer" {
   role_arn         = aws_iam_role.lambda[0].arn
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
-  filename         = var.summarizer_package
-  source_code_hash = var.summarizer_package != null ? filebase64sha256(var.summarizer_package) : null
+  filename         = local.lambda_packages.summarizer
+  source_code_hash = filebase64sha256(local.lambda_packages.summarizer)
   timeout          = 120
 
   environment = {
@@ -428,6 +441,8 @@ module "lambda_summarizer" {
     CLOUDFLARE_MODEL_ID              = var.cloudflare_model_id
     CLOUDFLARE_TIMEOUT_SECONDS       = tostring(var.cloudflare_timeout_seconds)
     CLOUDFLARE_API_TOKEN_SECRET_NAME = var.cloudflare_api_token_secret_name
+    SOURCE_STATUS_TABLE              = module.source_status_table.name
+    MAX_DAILY_SUMMARIES              = tostring(var.max_daily_summaries)
   }
 
   tags = merge(var.default_tags, { Service = "summarizer" })
@@ -441,8 +456,8 @@ module "lambda_checker" {
   role_arn         = aws_iam_role.lambda[0].arn
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
-  filename         = var.checker_package
-  source_code_hash = var.checker_package != null ? filebase64sha256(var.checker_package) : null
+  filename         = local.lambda_packages.checker
+  source_code_hash = filebase64sha256(local.lambda_packages.checker)
   timeout          = 15
 
   environment = {
@@ -461,8 +476,8 @@ module "lambda_dispatcher" {
   role_arn         = aws_iam_role.lambda[0].arn
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
-  filename         = var.dispatcher_package
-  source_code_hash = var.dispatcher_package != null ? filebase64sha256(var.dispatcher_package) : null
+  filename         = local.lambda_packages.dispatcher
+  source_code_hash = filebase64sha256(local.lambda_packages.dispatcher)
   timeout          = 15
 
   environment = {
@@ -481,8 +496,8 @@ module "lambda_postprocess" {
   role_arn         = aws_iam_role.lambda[0].arn
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
-  filename         = var.postprocess_package
-  source_code_hash = var.postprocess_package != null ? filebase64sha256(var.postprocess_package) : null
+  filename         = local.lambda_packages.postprocess
+  source_code_hash = filebase64sha256(local.lambda_packages.postprocess)
   timeout          = 240
 
   environment = {
@@ -511,17 +526,17 @@ module "lambda_queue_worker" {
   role_arn         = aws_iam_role.lambda[0].arn
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
-  filename         = var.queue_worker_package
-  source_code_hash = var.queue_worker_package != null ? filebase64sha256(var.queue_worker_package) : null
+  filename         = local.lambda_packages.queue_worker
+  source_code_hash = filebase64sha256(local.lambda_packages.queue_worker)
   timeout          = 240
 
   environment = {
-    COLLECTOR_LAMBDA_ARN      = local.collector_arn
-    PREPROCESSOR_LAMBDA_ARN   = local.preprocessor_arn
-    SUMMARIZER_LAMBDA_ARN     = local.summarizer_arn
-    STORE_LAMBDA_ARN          = local.store_arn
-    SUMMARY_TABLE_NAME        = module.summary_table.name
-    ALERT_TOPIC_ARN           = aws_sns_topic.alerts.arn
+    COLLECTOR_LAMBDA_ARN    = local.collector_arn
+    PREPROCESSOR_LAMBDA_ARN = local.preprocessor_arn
+    SUMMARIZER_LAMBDA_ARN   = local.summarizer_arn
+    STORE_LAMBDA_ARN        = local.store_arn
+    SUMMARY_TABLE_NAME      = module.summary_table.name
+    ALERT_TOPIC_ARN         = aws_sns_topic.alerts.arn
   }
 
   tags = merge(var.default_tags, { Service = "queue-worker" })
@@ -535,8 +550,8 @@ module "lambda_content_api" {
   role_arn         = aws_iam_role.lambda[0].arn
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
-  filename         = var.content_api_package
-  source_code_hash = var.content_api_package != null ? filebase64sha256(var.content_api_package) : null
+  filename         = local.lambda_packages.content_api
+  source_code_hash = filebase64sha256(local.lambda_packages.content_api)
   timeout          = 10
 
   environment = {
@@ -604,6 +619,11 @@ resource "aws_apigatewayv2_stage" "content" {
   api_id      = aws_apigatewayv2_api.content.id
   name        = local.api_stage_name
   auto_deploy = true
+
+  default_route_settings {
+    throttling_burst_limit = 20
+    throttling_rate_limit  = 10
+  }
 
   access_log_settings {
     destination_arn = aws_cloudwatch_log_group.content_api_gateway.arn
@@ -722,24 +742,25 @@ module "pipeline_state_machine" {
 }
 
 resource "aws_cloudwatch_dashboard" "pipeline" {
+  count          = var.enable_monitoring ? 1 : 0
   dashboard_name = "${local.project_prefix}-pipeline"
   dashboard_body = templatefile("${path.module}/templates/dashboard.json.tpl", {
-    state_machine_name  = module.pipeline_state_machine.name
-    collector_name      = var.enable_lambda_deployment ? module.lambda_collector[0].name : "collector"
-    preprocessor_name   = var.enable_lambda_deployment ? module.lambda_preprocessor[0].name : "preprocessor"
-    summarizer_name     = var.enable_lambda_deployment ? module.lambda_summarizer[0].name : "summarizer"
-    postprocess_name    = var.enable_lambda_deployment ? module.lambda_postprocess[0].name : "postprocess"
-    checker_name        = var.enable_lambda_deployment ? module.lambda_checker[0].name : "checker"
-    dispatcher_name     = var.enable_lambda_deployment ? module.lambda_dispatcher[0].name : "dispatcher"
-    queue_worker_name   = var.enable_lambda_deployment ? module.lambda_queue_worker[0].name : "queue-worker"
-    summary_table_name  = module.summary_table.name
-    raw_queue_name      = module.raw_queue.queue_name
-    region              = var.aws_region
+    state_machine_name = module.pipeline_state_machine.name
+    collector_name     = var.enable_lambda_deployment ? module.lambda_collector[0].name : "collector"
+    preprocessor_name  = var.enable_lambda_deployment ? module.lambda_preprocessor[0].name : "preprocessor"
+    summarizer_name    = var.enable_lambda_deployment ? module.lambda_summarizer[0].name : "summarizer"
+    postprocess_name   = var.enable_lambda_deployment ? module.lambda_postprocess[0].name : "postprocess"
+    checker_name       = var.enable_lambda_deployment ? module.lambda_checker[0].name : "checker"
+    dispatcher_name    = var.enable_lambda_deployment ? module.lambda_dispatcher[0].name : "dispatcher"
+    queue_worker_name  = var.enable_lambda_deployment ? module.lambda_queue_worker[0].name : "queue-worker"
+    summary_table_name = module.summary_table.name
+    raw_queue_name     = module.raw_queue.queue_name
+    region             = var.aws_region
   })
 }
 
 resource "aws_cloudwatch_metric_alarm" "summarizer_errors" {
-  count               = var.enable_lambda_deployment ? 1 : 0
+  count               = var.enable_lambda_deployment && var.enable_monitoring ? 1 : 0
   alarm_name          = "${local.project_prefix}-summarizer-errors"
   alarm_description   = "prod summarizer Lambda errors detected (sum >= 1 in 5 minutes)"
   comparison_operator = "GreaterThanOrEqualToThreshold"
@@ -759,7 +780,7 @@ resource "aws_cloudwatch_metric_alarm" "summarizer_errors" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "postprocess_errors" {
-  count               = var.enable_lambda_deployment ? 1 : 0
+  count               = var.enable_lambda_deployment && var.enable_monitoring ? 1 : 0
   alarm_name          = "${local.project_prefix}-postprocess-errors"
   alarm_description   = "prod postprocess Lambda errors detected (sum >= 1 in 5 minutes)"
   comparison_operator = "GreaterThanOrEqualToThreshold"
@@ -779,6 +800,7 @@ resource "aws_cloudwatch_metric_alarm" "postprocess_errors" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "pipeline_failures" {
+  count               = var.enable_monitoring ? 1 : 0
   alarm_name          = "${local.project_prefix}-pipeline-failures"
   alarm_description   = "prod Step Functions pipeline recorded execution failure"
   comparison_operator = "GreaterThanOrEqualToThreshold"
@@ -798,6 +820,7 @@ resource "aws_cloudwatch_metric_alarm" "pipeline_failures" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "api_gateway_5xx" {
+  count               = var.enable_monitoring ? 1 : 0
   alarm_name          = "${local.project_prefix}-api-5xx"
   alarm_description   = "prod content API has 5xx responses (sum >= 5 in 5 minutes)"
   comparison_operator = "GreaterThanOrEqualToThreshold"
@@ -891,26 +914,7 @@ resource "aws_amplify_app" "frontend" {
   iam_service_role_arn = aws_iam_role.amplify_service[0].arn
   repository           = trimspace(var.frontend_repository) != "" ? var.frontend_repository : null
   access_token         = trimspace(var.amplify_github_access_token) != "" ? var.amplify_github_access_token : null
-  build_spec           = <<-EOT
-    version: 1
-    applications:
-      - appRoot: frontend
-        frontend:
-          phases:
-            preBuild:
-              commands:
-                - npm ci
-            build:
-              commands:
-                - npm run build
-        artifacts:
-          baseDirectory: .next
-          files:
-            - '**/*'
-        cache:
-          paths:
-            - node_modules/**/*
-    EOT
+  build_spec           = file("${path.module}/../../../../amplify.yml")
 
   environment_variables = merge(
     {
@@ -952,9 +956,15 @@ resource "aws_amplify_branch" "frontend" {
 }
 
 data "aws_route53_zone" "frontend_custom_domain" {
-  count        = (local.custom_domain_name != "" && var.enable_frontend_hosting) ? 1 : 0
+  count        = (local.custom_domain_name != "" && var.enable_frontend_hosting && !var.create_frontend_dns_zone) ? 1 : 0
   name         = local.custom_domain_name
   private_zone = false
+}
+
+resource "aws_route53_zone" "frontend_custom_domain" {
+  count = (local.custom_domain_name != "" && var.enable_frontend_hosting && var.create_frontend_dns_zone) ? 1 : 0
+  name  = local.custom_domain_name
+  tags  = var.default_tags
 }
 
 resource "aws_amplify_domain_association" "frontend_domain" {
@@ -975,6 +985,7 @@ resource "aws_amplify_domain_association" "frontend_domain" {
 
   depends_on = [
     aws_amplify_branch.frontend,
-    data.aws_route53_zone.frontend_custom_domain
+    data.aws_route53_zone.frontend_custom_domain,
+    aws_route53_zone.frontend_custom_domain
   ]
 }

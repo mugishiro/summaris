@@ -11,8 +11,9 @@ function formatIso(dateIso: string) {
   return new Date(dateIso).toLocaleString('ja-JP', { hour12: false });
 }
 
-export default async function ClusterDetailPage({ params }: { params: { id: string } }) {
-  const cluster = await fetchClusterById(params.id);
+export default async function ClusterDetailPage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const cluster = await fetchClusterById(id);
 
   if (!cluster) {
     notFound();

@@ -35,6 +35,9 @@ terraform.tfstate.*
 # AWS credentials or overrides (do not commit real values)
 *.tfvars
 *.tfvars.json
+!*.example.tfvars
+*.tfplan
+*.tfplan.json
 .env
 .env.*
 infra/terraform/stacks/pipeline/prod.secrets.auto.tfvars

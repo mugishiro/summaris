@@ -8,8 +8,8 @@ import {
 import { ClusterDataError } from '../errors';
 
 const API_BASE_URL =
-  process.env.NEWS_API_BASE_URL ??
-  process.env.NEXT_PUBLIC_API_BASE_URL ??
+  process.env.NEWS_API_BASE_URL ||
+  process.env.NEXT_PUBLIC_API_BASE_URL ||
   '';
 
 const CLUSTERS_ENDPOINT =

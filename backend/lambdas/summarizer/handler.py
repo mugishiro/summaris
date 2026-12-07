@@ -98,6 +98,8 @@ CLOUDFLARE_API_TOKEN = _get_env("CLOUDFLARE_API_TOKEN", "")
 CLOUDFLARE_API_TOKEN_SECRET_NAME = _get_env("CLOUDFLARE_API_TOKEN_SECRET_NAME", "")
 CLOUDFLARE_MODEL_ID = _get_env("CLOUDFLARE_MODEL_ID", "@cf/meta/llama-3-8b-instruct")
 CLOUDFLARE_TIMEOUT_SECONDS = _get_float_env("CLOUDFLARE_TIMEOUT_SECONDS", 40.0)
+MAX_DAILY_SUMMARIES = _get_int_env("MAX_DAILY_SUMMARIES", 0)
+USAGE_TABLE_NAME = _get_env("SOURCE_STATUS_TABLE", "")
 
 GUARDRAIL_PROMPT = (
     "出力する JSON は次の仕様に厳密に従ってください:\n"
@@ -129,9 +131,17 @@ class PromptPayload:
 
 
 def load_prompt() -> PromptConfig:
-    """Fetch prompt templates from Secrets Manager."""
+    """Use the built-in prompt unless a Secrets Manager override is configured."""
     if not SECRET_NAME:
-        raise ConfigurationError("PROMPT_SECRET_NAME must be configured for summarizer")
+        return PromptConfig(
+            system=(
+                "You are a news editor. Summarize the supplied article in Japanese. "
+                "Translate foreign-language facts into Japanese, ignoring navigation, menus and related links. "
+                "Return a JSON object with a single summary_long field containing 2-4 Japanese sentences, "
+                "at most 500 Japanese characters. Use only the supplied article, even if the events are unfamiliar."
+            ),
+            user_template="Summarize this article in Japanese:\n{article_body}\n\n{guidance}",
+        )
     try:
         response = secrets_manager.get_secret_value(SecretId=SECRET_NAME)
     except (ClientError, BotoCoreError) as exc:
@@ -422,6 +432,17 @@ def call_bedrock(prompt: PromptPayload) -> Dict[str, Any]:
     while attempt < BEDROCK_MAX_ATTEMPTS:
         attempt += 1
         try:
+            if "nova" in BEDROCK_MODEL_ID:
+                response = bedrock.converse(
+                    modelId=BEDROCK_MODEL_ID,
+                    system=[{"text": prompt.system}],
+                    messages=[{"role": "user", "content": [{"text": prompt.user}]}],
+                    inferenceConfig={"maxTokens": BEDROCK_MAX_TOKENS, "temperature": 0.2},
+                )
+                return {"content": [
+                    {"type": "text", "text": part["text"]}
+                    for part in response["output"]["message"]["content"] if "text" in part
+                ]}
             response = bedrock.invoke_model(
                 body=serialized,
                 modelId=BEDROCK_MODEL_ID,
@@ -554,6 +575,29 @@ def _coerce_requested_at(value: Any) -> Optional[int]:
     return None
 
 
+def _reserve_daily_summary() -> None:
+    """Atomically cap paid generation attempts across all Lambda instances (UTC day)."""
+    if MAX_DAILY_SUMMARIES <= 0:
+        return
+    if not USAGE_TABLE_NAME:
+        raise ConfigurationError("SOURCE_STATUS_TABLE is required when limiting summaries")
+    now = int(time.time())
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    table = boto3.resource("dynamodb", region_name=REGION).Table(USAGE_TABLE_NAME)
+    try:
+        table.update_item(
+            Key={"pk": "USAGE#SUMMARIES", "sk": day},
+            UpdateExpression="SET expires_at = :expires ADD #count :one",
+            ConditionExpression="attribute_not_exists(#count) OR #count < :limit",
+            ExpressionAttributeNames={"#count": "count"},
+            ExpressionAttributeValues={":expires": now + 172800, ":one": 1, ":limit": MAX_DAILY_SUMMARIES},
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            raise ExternalServiceError("本日の要約生成の上限に達しました。翌日以降にお試しください。") from exc
+        raise
+
+
 def _should_generate_detailed(event: Dict[str, Any]) -> bool:
     if event.get("generate_detailed_summary"):
         return True
@@ -612,6 +656,7 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
     prompt_config = load_prompt()
     prompt = build_prompt(prompt_config, event["article_body"])
+    _reserve_daily_summary()
 
     provider = SUMMARIZER_PROVIDER if SUMMARIZER_PROVIDER in {"bedrock", "cloudflare"} else "bedrock"
     if provider == "cloudflare":
