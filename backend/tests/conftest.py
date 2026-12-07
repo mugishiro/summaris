@@ -6,8 +6,19 @@ duplicated sys.path tweaks inside each test module.
 """
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
+
+
+# Tests stub AWS calls; importing handlers must not require local credentials or IMDS.
+for key, value in {
+    "AWS_DEFAULT_REGION": "ap-northeast-1",
+    "AWS_ACCESS_KEY_ID": "testing",
+    "AWS_SECRET_ACCESS_KEY": "testing",
+    "AWS_EC2_METADATA_DISABLED": "true",
+}.items():
+    os.environ.setdefault(key, value)
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]

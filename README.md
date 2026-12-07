@@ -35,6 +35,8 @@ TEST_CONTENT_API_URL="$(terraform output -raw content_api_url)" \
 
 Keep the production Terraform state and configuration backed up securely; state files and credentials are intentionally ignored by Git. Do not reuse a saved plan after rebuilding Lambda ZIPs; generate a new plan so the package hashes match the deployed code. The standard `npm run build` still builds the SSR app, while `build:static` builds an isolated copy and writes the deployable site to `dist/frontend`.
 
+GitHub Actions runs backend tests with test credentials, mocked API client tests, a static frontend build, and Terraform format/validation checks. These checks work without a deployed API or AWS credentials. Set `TEST_CONTENT_API_URL` explicitly to run the additional live API integration tests shown above.
+
 ## Sources (Polling Interval)
 - BBC World News (every hour)
 - NHK News (every 2 hours)
