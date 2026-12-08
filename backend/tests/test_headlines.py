@@ -39,6 +39,13 @@ def test_japanese_title_skips_paid_call_and_quota(clients):
     clients[1].update_item.assert_not_called()
 
 
+def test_keeps_japanese_translation_with_latin_company_names_and_hashtags(clients):
+    translated = "アフリカ：Acrow Bridgeのポール・サリバン氏に聞く - #USAfricaBizSummit2026"
+    clients[0].converse.return_value["output"]["message"]["content"][0]["text"] = translated
+    assert translate("Africa: Q&A with Acrow Bridge's Paul Sullivan - #USAfricaBizSummit2026", clients) == translated
+    assert cached_translation({"headline_translated": translated, "headline_translation_hash": title_hash("Original")}, "Original") == translated
+
+
 def test_foreign_title_with_a_japanese_name_is_still_translated(clients):
     translate("Japanese readers discuss the phrase ありがとう in a new book", clients)
     clients[0].converse.assert_called_once()

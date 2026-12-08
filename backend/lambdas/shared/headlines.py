@@ -45,7 +45,9 @@ def valid_translation(value: Any) -> bool:
         and len(value) <= MAX_TRANSLATION_CHARACTERS
         and "\n" not in value
         and not value.lstrip().startswith(("{", "[", "```"))
-        and is_japanese_title(value)
+        # Latin company names and hashtags can outnumber Japanese characters
+        # in a correctly translated headline. Keep them intact.
+        and bool(JAPANESE.search(value))
     )
 
 
