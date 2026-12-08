@@ -16,6 +16,7 @@ from decimal import Decimal
 from typing import Any, Dict
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 try:
@@ -25,6 +26,7 @@ try:
         resolve_api_token,
     )
     from backend.lambdas.shared.url import ensure_source_link
+    from backend.lambdas.shared.headlines import cached_translation, title_hash, translate_headline
 except ModuleNotFoundError:
     from shared.cloudflare import (
         CloudflareIntegrationError,
@@ -32,6 +34,7 @@ except ModuleNotFoundError:
         resolve_api_token,
     )
     from shared.url import ensure_source_link
+    from shared.headlines import cached_translation, title_hash, translate_headline
 
 
 LOGGER = logging.getLogger(__name__)
@@ -41,6 +44,10 @@ TABLE_NAME = os.getenv("SUMMARY_TABLE_NAME", "")
 RAW_BUCKET = os.getenv("RAW_BUCKET_NAME")
 ENABLE_TITLE_TRANSLATION = os.getenv("ENABLE_TITLE_TRANSLATION", "true").lower() == "true"
 ENABLE_SUMMARY_TRANSLATION = os.getenv("ENABLE_SUMMARY_TRANSLATION", "true").lower() == "true"
+TITLE_TRANSLATION_PROVIDER = os.getenv("TITLE_TRANSLATION_PROVIDER", "cloudflare")
+TITLE_TRANSLATION_MODEL_ID = os.getenv("TITLE_TRANSLATION_MODEL_ID", "global.anthropic.claude-haiku-4-5-20251001-v1:0")
+MAX_DAILY_TITLE_TRANSLATIONS = int(os.getenv("MAX_DAILY_TITLE_TRANSLATIONS", "1000"))
+SOURCE_STATUS_TABLE = os.getenv("SOURCE_STATUS_TABLE", "")
 TRANSLATE_REGION = os.getenv("TRANSLATE_REGION") or os.getenv("AWS_REGION")
 DETAIL_TTL_SECONDS = int(os.getenv("DETAIL_TTL_SECONDS", "43200"))
 SUMMARY_TTL_SECONDS = int(os.getenv("SUMMARY_TTL_SECONDS", "172800"))
@@ -55,6 +62,10 @@ SUMMARY_FALLBACK_MESSAGE = "本文から要約を生成できませんでした�
 dynamodb = boto3.resource("dynamodb")
 s3_client = boto3.client("s3")
 secrets_manager = boto3.client("secretsmanager", region_name=TRANSLATE_REGION or os.getenv("AWS_REGION"))
+bedrock = boto3.client(
+    "bedrock-runtime", region_name=TRANSLATE_REGION or os.getenv("AWS_REGION"),
+    config=Config(connect_timeout=5, read_timeout=25, retries={"total_max_attempts": 1}),
+)
 
 _JP_CHAR_PATTERN = re.compile(r"[\u3040-\u30ff\u4e00-\u9faf]")
 
@@ -170,15 +181,16 @@ def _translate_headline(title: str | None) -> str | None:
         return None
     if not title:
         return None
+    if TITLE_TRANSLATION_PROVIDER == "bedrock":
+        usage_table = dynamodb.Table(SOURCE_STATUS_TABLE) if SOURCE_STATUS_TABLE else None
+        return translate_headline(title, client=bedrock, model_id=TITLE_TRANSLATION_MODEL_ID,
+                                  usage_table=usage_table, daily_limit=MAX_DAILY_TITLE_TRANSLATIONS)
     if _contains_japanese(title):
         return title
 
     translated = _translate_with_cloudflare(title)
     if translated:
         cleaned = translated.strip()
-        japanese_only = _extract_japanese_text(cleaned)
-        if japanese_only:
-            return japanese_only
         if cleaned and cleaned != title.strip() and _contains_japanese(cleaned):
             return cleaned
     return None
@@ -344,11 +356,7 @@ def _build_summary_item(
 
     if headline_translated:
         item["headline_translated"] = headline_translated
-    else:
-        summaries = payload["summaries"]
-        summary_brief = (summaries.get("summary_long") or "").strip()
-        if _contains_japanese(summary_brief):
-            item["headline_translated"] = _truncate_title(summary_brief, 90)
+        item["headline_translation_hash"] = title_hash(payload["item"]["title"])
 
     if detail_ready:
         item["detail_status"] = "ready"
@@ -392,6 +400,9 @@ def put_summary(payload: Dict[str, Any]) -> None:
     payload["summaries"] = dict(summaries_for_store)
 
     detail_ready = is_detail_invocation and summary_long_value != ""
+    headline_translated = cached_translation(existing_item, payload["item"]["title"])
+    if headline_translated is None:
+        headline_translated = _translate_headline(payload["item"]["title"])
     item = _build_summary_item(
         payload=payload,
         existing_item=existing_item,
@@ -399,7 +410,7 @@ def put_summary(payload: Dict[str, Any]) -> None:
         detail_ready=detail_ready,
         requested_at=requested_at,
         processed_link=processed_link,
-        headline_translated=_translate_headline(payload["item"]["title"]),
+        headline_translated=headline_translated,
         now=now,
     )
     table.put_item(Item=_sanitize_for_dynamodb(item))

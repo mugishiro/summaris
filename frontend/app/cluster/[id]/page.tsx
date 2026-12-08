@@ -2,6 +2,7 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 
 import { fetchClusterById } from '../../../lib/api-client';
+import { deriveDisplayTitle } from '../../../lib/cluster-helpers';
 import { SourceCredits } from '../../../components/source-credits';
 
 export const dynamic = 'force-dynamic';
@@ -27,7 +28,7 @@ export default async function ClusterDetailPage({ params }: { params: Promise<{ 
         </Link>
       </nav>
       <header className="flex flex-col gap-2">
-        <h1 className="text-2xl font-semibold text-slate-100">{cluster.headline}</h1>
+        <h1 className="text-2xl font-semibold text-slate-100">{deriveDisplayTitle(cluster)}</h1>
         <div className="flex flex-wrap items-center gap-3 text-sm text-slate-400">
           <p>最終更新: {formatIso(cluster.updatedAt)}</p>
         </div>

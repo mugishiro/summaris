@@ -317,9 +317,35 @@ variable "cloudflare_api_token_secret_name" {
 }
 
 variable "enable_title_translation" {
-  description = "Enable Cloudflare-based headline translation in postprocess Lambda"
+  description = "Enable cached Japanese headline translation in postprocess Lambda"
   type        = bool
   default     = true
+}
+
+variable "title_translation_provider" {
+  description = "Headline translation provider (bedrock or cloudflare)"
+  type        = string
+  default     = "bedrock"
+  validation {
+    condition     = contains(["bedrock", "cloudflare"], var.title_translation_provider)
+    error_message = "Choose bedrock or cloudflare."
+  }
+}
+
+variable "title_translation_model_id" {
+  description = "Bedrock model or inference profile used for headline translation"
+  type        = string
+  default     = "global.anthropic.claude-haiku-4-5-20251001-v1:0"
+}
+
+variable "max_daily_title_translations" {
+  description = "Maximum paid headline translation attempts per UTC day; zero disables paid translation"
+  type        = number
+  default     = 1000
+  validation {
+    condition     = var.max_daily_title_translations >= 0 && floor(var.max_daily_title_translations) == var.max_daily_title_translations
+    error_message = "The daily limit must be a nonnegative integer."
+  }
 }
 
 variable "enable_summary_translation" {

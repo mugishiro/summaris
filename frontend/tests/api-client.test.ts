@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 const cluster = {
   id: 'bbc-world-sample',
   headline: 'Sample headline',
+  headlineJa: '日本語に翻訳した見出し',
   updatedAt: '2026-12-07T00:00:00Z',
   importance: 'medium',
   topics: [],
@@ -37,6 +38,7 @@ describe('API client without a deployed backend', () => {
     expect(clusters[0]).toMatchObject({
       id: cluster.id,
       headline: cluster.headline,
+      headlineJa: cluster.headlineJa,
       createdAt: cluster.updatedAt,
       sources: [{ articleUrl: cluster.sources[0].url }]
     });

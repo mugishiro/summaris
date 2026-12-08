@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
+import { deriveDisplayTitle } from '../lib/cluster-helpers';
 
 import type { ClusterSummary } from '../lib/types';
 import { SourceCredits } from './source-credits';
@@ -52,7 +53,7 @@ export function ClusterCard({ cluster }: { cluster: ClusterSummary }) {
         href={`/cluster/${cluster.id}`}
         className="line-clamp-2 break-words text-lg font-semibold text-slate-900 transition-colors hover:text-sky-600 dark:text-slate-100 dark:hover:text-sky-200"
       >
-        {cluster.headline}
+        {deriveDisplayTitle(cluster)}
       </Link>
       <DetailStatusBadge status={cluster.detailStatus} className="self-start" />
       <p className="break-words text-sm leading-relaxed text-slate-700 dark:text-slate-300">

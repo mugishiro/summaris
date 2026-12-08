@@ -1,4 +1,5 @@
 """Build deployable Lambda ZIPs from current sources, independent of host CPU."""
+import argparse
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,6 +13,12 @@ LAMBDAS = ROOT / "backend" / "lambdas"
 
 
 def main() -> None:
+    sources = sorted(LAMBDAS.glob("*/handler.py"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--only", choices=[source.parent.name for source in sources])
+    args = parser.parse_args()
+    if args.only:
+        sources = [source for source in sources if source.parent.name == args.only]
     output = ROOT / "dist"
     output.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="news-lambda-") as temporary:
@@ -23,7 +30,7 @@ def main() -> None:
              "-r", str(ROOT / "backend" / "requirements-poc.txt")],
             check=True,
         )
-        for source in sorted(LAMBDAS.glob("*/handler.py")):
+        for source in sources:
             staging = Path(temporary) / source.parent.name
             shutil.copytree(dependencies, staging,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "bin"))

@@ -5,7 +5,7 @@ import pytest
 
 REQUIRED_SHARED_FILES = {
     "summarizer": {"shared/cloudflare.py"},
-    "postprocess": {"shared/cloudflare.py"},
+    "postprocess": {"shared/cloudflare.py", "shared/headlines.py"},
 }
 
 

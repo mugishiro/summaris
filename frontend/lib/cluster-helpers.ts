@@ -17,28 +17,8 @@ export type SourceGroup = {
   clusters: ClusterSummary[];
 };
 
-function containsJapanese(text: string): boolean {
-  return /[\u3040-\u30ff\u4e00-\u9faf]/.test(text);
-}
-
 export function deriveDisplayTitle(cluster: ClusterSummary): string {
-  const candidate = cluster.headlineJa?.trim();
-  if (candidate) {
-    return candidate;
-  }
-  const original = cluster.headline.trim();
-  if (containsJapanese(original)) {
-    return original;
-  }
-  const detail = (cluster.summaryLong ?? '').trim();
-  if (!detail) {
-    return original;
-  }
-  const sentenceMatch = detail.match(/[^。!?！？]+/);
-  if (sentenceMatch && sentenceMatch[0].length > 0) {
-    return sentenceMatch[0];
-  }
-  return detail.length > 0 ? detail : original;
+  return cluster.headlineJa?.trim() || cluster.headline.trim();
 }
 
 export function formatDisplayDate(timestamp?: string): string {

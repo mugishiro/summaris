@@ -505,6 +505,10 @@ module "lambda_postprocess" {
     RAW_BUCKET_NAME                      = module.raw_archive_bucket.bucket_name
     ENABLE_TITLE_TRANSLATION             = tostring(var.enable_title_translation)
     ENABLE_SUMMARY_TRANSLATION           = tostring(var.enable_summary_translation)
+    TITLE_TRANSLATION_PROVIDER           = var.title_translation_provider
+    TITLE_TRANSLATION_MODEL_ID           = var.title_translation_model_id
+    MAX_DAILY_TITLE_TRANSLATIONS         = tostring(var.max_daily_title_translations)
+    SOURCE_STATUS_TABLE                  = module.source_status_table.name
     TRANSLATE_REGION                     = var.aws_region
     DETAIL_TTL_SECONDS                   = tostring(var.detail_ttl_seconds)
     SUMMARY_TTL_SECONDS                  = tostring(var.summary_ttl_seconds)
