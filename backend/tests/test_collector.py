@@ -132,3 +132,16 @@ def test_no_second_feed_read_for_full_body_or_embedded_excerpt(monkeypatch):
     event["request_context"]["reason"] = "detail"
     with pytest.raises(RuntimeError):
         collector.handle(event, None)
+
+
+def test_nhk_uses_publisher_excerpt_without_site_navigation(monkeypatch):
+    monkeypatch.setattr(collector, "fetch_body", lambda url: pytest.fail("No page chrome"))
+    event = {"source": {"id": "nhk-news"}, "request_context": {"reason": "ingest"},
+             "item": {"link": "https://news.web.nhk/newsweb/na/sample", "title": "見出し",
+                      "rss_excerpt": "<p>配信された抜粋です。次の文は途中で…</p>"}}
+    result = collector.handle(event, None)
+    assert result["article_body"] == "配信された抜粋です。"
+    assert result["metrics"]["fallback"] == "rss"
+    del event["item"]["rss_excerpt"]
+    monkeypatch.setattr(collector, "_fetch_feed_entry_text", lambda *args: None)
+    assert collector.handle(event, None)["metrics"] == {"body_unavailable": "no_excerpt"}

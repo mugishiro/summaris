@@ -110,7 +110,8 @@ back to a labelled collection time. The article view distinguishes both.
 IDs contain the source ID and a final URL digest.
 The `bodySource` field identifies article text (`article`), a feed excerpt
 (`rss`), an unavailable body (`headline_only`) or uncertain legacy data
-(`unknown`). The UI labels excerpts and links headline-only entries directly
+(`unknown`). NHK uses the official RSS excerpt because its public HTML contains navigation
+and only a short preview. The UI labels excerpts and links headline-only entries directly
 to the publisher. The API skips generation for these entries.
 
 A POST claims an attempt with a timestamp and a unique ID, then invokes Queue

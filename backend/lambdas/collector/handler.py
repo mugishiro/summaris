@@ -426,14 +426,18 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     raw_feed = event.get("endpoint", {}).get("url")
     feed_url = _resolve_feed_url(url, raw_feed)
 
-    LOGGER.info("Fetching article url=%s", url)
-    try:
-        body = fetch_body(url)
-        primary_error = None
-    except Exception as exc:  # pylint: disable=broad-except
-        LOGGER.warning("Primary fetch failed for %s: %s", url, exc)
-        body = ""
-        primary_error = exc
+    # The public NHK page contains navigation and a short preview. The
+    # publisher's RSS description isolates the actual news from page chrome.
+    feed_only = urlparse(url).hostname == "news.web.nhk"
+    body = ""
+    primary_error = None
+    if not feed_only:
+        LOGGER.info("Fetching article url=%s", url)
+        try:
+            body = fetch_body(url)
+        except Exception as exc:  # pylint: disable=broad-except
+            LOGGER.warning("Primary fetch failed for %s: %s", url, exc)
+            primary_error = exc
 
     duration = time.time() - start
     LOGGER.info("Fetch attempt completed in %.2fs", duration)
@@ -462,6 +466,9 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             feed_entry_body = _fetch_feed_entry_text(feed_url, url)
     else:
         item.pop("rss_excerpt", None)
+    if feed_only and feed_entry_body and feed_entry_body.endswith(("…", "...")) and "。" in feed_entry_body:
+        # Drop the fragment where the publisher cut off the preview.
+        feed_entry_body = feed_entry_body.rsplit("。", 1)[0] + "。"
     used_rss = False
     if feed_entry_body:
         if not normalized_body:
@@ -476,13 +483,13 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     if not normalized_body:
         # Keep a linked headline when the publisher denies access. Do not
         # synthesize article text or retry a permanent denial ten times.
-        if (isinstance(primary_error, urllib.error.HTTPError)
-                and primary_error.code in {403, 404, 410}
-                and (event.get("request_context") or {}).get("reason") == "ingest"
+        denied = isinstance(primary_error, urllib.error.HTTPError) and primary_error.code in {403, 404, 410}
+        if ((feed_only or denied) and (event.get("request_context") or {}).get("reason") == "ingest"
                 and item.get("title")):
-            LOGGER.warning("Headline only item=%s HTTP=%s", item.get("id"), primary_error.code)
+            reason = "no_excerpt" if feed_only else primary_error.code
+            LOGGER.warning("Headline only item=%s reason=%s", item.get("id"), reason)
             return {"source": event["source"], "item": item, "request_context": event["request_context"],
-                    "metrics": {"body_unavailable": primary_error.code}}
+                    "metrics": {"body_unavailable": reason}}
         if primary_error:
             raise RuntimeError(f"Collector failed: {primary_error}") from primary_error
         raise RuntimeError("Collector failed: Unable to obtain article body")

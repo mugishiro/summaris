@@ -241,3 +241,12 @@ def test_handle_cloudflare_fallback(monkeypatch: pytest.MonkeyPatch):
     assert result["summaries"]["summary_long"] == "長い"
     assert result["llm"]["provider"] == "bedrock"
     assert result["llm"]["fallback_origin"]["provider"] == "cloudflare"
+
+
+def test_japanese_paraphrase_can_match_without_copying_a_clause():
+    article = "市内の鉄道会社が来月から運賃の値上げを行うと発表しました。"
+    summary = {"summary_long": "鉄道運賃が来月改定されます。"}
+    assert summarizer._enforce_summary_quality(article, summary) == summary
+    unrelated = {"summary_long": "宇宙探査船が月面に着陸したと発表しました。"}
+    assert not summarizer._enforce_summary_quality(article, unrelated)["summary_long"]
+    assert not summarizer._has_article_overlap(article, "発表。")

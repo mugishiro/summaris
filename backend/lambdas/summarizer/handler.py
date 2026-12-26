@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
@@ -281,9 +282,23 @@ def _tokenize(text: str) -> list[str]:
     return tokens
 
 
+def _japanese_terms(text: str) -> set[str]:
+    """Use distinct pairs within Kanji/Katakana runs, excluding particles."""
+    words = re.findall(r"[一-龯々ァ-ヺー]{2,}", unicodedata.normalize("NFKC", text))
+    return {word[i:i + 2] for word in words for i in range(len(word) - 1)}
+
+
 def _has_article_overlap(article: str, summary: str) -> bool:
     if not article or not summary:
         return False
+    if _contains_japanese(summary) and _contains_japanese(article):
+        # A paraphrase rarely repeats an entire punctuation-delimited clause.
+        # Require several shared terms, never just a sentence ending.
+        if len(summary.strip()) >= 6 and summary.strip() in article:
+            return True
+        terms = _japanese_terms(summary)
+        matches = terms & _japanese_terms(article)
+        return len(matches) >= 2 and len(matches) * 5 >= len(terms)
     article_normalised = article.lower()
     tokens = _tokenize(summary)[:40]
     if not tokens:
@@ -324,11 +339,7 @@ def _enforce_summary_quality(article: str, summaries: Dict[str, Any]) -> Dict[st
 
     if article:
         article_has_jp = _contains_japanese(article)
-        summary_has_jp = any(
-            _contains_japanese(text)
-            for text in (summary_detail,)
-            if text
-        )
+        summary_has_jp = _contains_japanese(summary_detail)
         # 言語が明らかに異なる（例: 英文本文 + 日本語要約）の場合は重複チェックをスキップ
         if article_has_jp == summary_has_jp:
             if not _has_article_overlap(article, summary_detail):
