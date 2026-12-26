@@ -74,7 +74,7 @@ def test_daily_limit_fails_before_calling_model(monkeypatch):
     monkeypatch.setattr(summarizer.boto3, "resource", lambda *args, **kwargs: Resource())
     monkeypatch.setattr(summarizer, "call_bedrock", lambda *args: pytest.fail("Paid model must not be called"))
     monkeypatch.setattr(summarizer, "call_cloudflare", lambda *args: pytest.fail("Paid model must not be called"))
-    with pytest.raises(summarizer.ExternalServiceError, match="本日の要約生成の上限"):
+    with pytest.raises(summarizer.DailySummaryLimitExceeded):
         summarizer.handle({"article_body": "記事本文", "generate_detailed_summary": True}, None)
 
 

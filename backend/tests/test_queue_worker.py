@@ -113,7 +113,7 @@ def test_failure_retries_after_cooldown(news_db, pipeline, monkeypatch):
 def test_daily_limit_and_empty_output(news_db, pipeline):
     http()
     detail = json.loads(pipeline.invoke.call_args.kwargs["Payload"])
-    worker._invoke_lambda.side_effect = RuntimeError("本日の要約生成の上限に達しました。")
+    worker._invoke_lambda.side_effect = worker.DailySummaryLimitExceeded("quota")
     worker.handle(detail, None)
     assert http()[1]["detailFailureReason"] == "daily_limit"
     news_db.update_item(Key=KEY, UpdateExpression="SET detail_failed_at = :t",
@@ -223,3 +223,29 @@ def test_truncated_model_output_fails_without_caching(news_db, pipeline):
     assert worker.handle(detail, None) == {"status": "failed", "reason": "summarizer_failed"}
     assert http("GET")[1]["summaryLong"] == ""
     assert "detail_ready_at" not in news_db.get_item(Key=KEY)["Item"]
+
+
+@pytest.mark.parametrize("escaped", [False, True])
+def test_lambda_quota_error_uses_type_not_message(monkeypatch, escaped):
+    error = {"errorType": "DailySummaryLimitExceeded", "errorMessage": "上限"}
+    response = {"FunctionError": "Unhandled",
+                "Payload": io.BytesIO(json.dumps(error, ensure_ascii=escaped).encode())}
+    monkeypatch.setattr(worker.lambda_client, "invoke", Mock(return_value=response))
+    with pytest.raises(worker.DailySummaryLimitExceeded):
+        worker._invoke_lambda("summarizer", {})
+    error.update(errorType="RuntimeError", errorMessage="本日の要約生成の上限")
+    response["Payload"] = io.BytesIO(json.dumps(error, ensure_ascii=False).encode())
+    with pytest.raises(RuntimeError) as caught:
+        worker._invoke_lambda("summarizer", {})
+    assert not isinstance(caught.value, worker.DailySummaryLimitExceeded)
+
+
+def test_shared_cache_only_for_successful_listing(news_db, pipeline):
+    def request(method, path):
+        return api.handle({"requestContext": {"http": {"method": method, "path": path}}}, None)
+    response = request("GET", "/clusters")
+    assert response["statusCode"] == 200
+    assert response["headers"]["Cache-Control"] == "public, max-age=0, s-maxage=30"
+    for method, path in [("GET", f"/clusters/{ID}"), ("GET", "/clusters/unknown"),
+                         ("POST", f"/clusters/{ID}/summaries"), ("GET", f"/clusters/{ID}/summaries")]:
+        assert request(method, path)["headers"]["Cache-Control"] == "no-store"

@@ -14,12 +14,16 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 try:
+    from backend.lambdas.shared.exceptions import ConfigurationError, DailySummaryLimitExceeded, ExternalServiceError
+    from backend.lambdas.shared.config import get_int_env as _get_int_env, get_float_env as _get_float_env
     from backend.lambdas.shared.cloudflare import (
         CloudflareIntegrationError,
         call_cloudflare_ai,
         resolve_api_token,
     )
 except ModuleNotFoundError:  # Lambda package vendor
+    from shared.exceptions import ConfigurationError, DailySummaryLimitExceeded, ExternalServiceError
+    from shared.config import get_int_env as _get_int_env, get_float_env as _get_float_env
     from shared.cloudflare import (
         CloudflareIntegrationError,
         call_cloudflare_ai,
@@ -31,14 +35,6 @@ LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
 
 
-class ConfigurationError(RuntimeError):
-    """Raised when required environment settings are missing or invalid."""
-
-
-class ExternalServiceError(RuntimeError):
-    """Raised when downstream services return recoverable errors."""
-
-
 def _get_env(key: str, default: str | None = None, *, required: bool = False) -> str:
     value = os.getenv(key)
     if value is None or value == "":
@@ -46,34 +42,6 @@ def _get_env(key: str, default: str | None = None, *, required: bool = False) ->
             raise ConfigurationError(f"Environment variable {key} must be set")
         return default if default is not None else ""
     return value
-
-
-def _get_int_env(key: str, default: int | None = None, *, required: bool = False) -> int:
-    value = os.getenv(key)
-    if value is None:
-        if required and default is None:
-            raise ConfigurationError(f"Environment variable {key} must be set")
-        if default is None:
-            raise ConfigurationError(f"Environment variable {key} is missing and no default provided")
-        return default
-    try:
-        return int(value)
-    except ValueError as exc:
-        raise ConfigurationError(f"Environment variable {key} must be an integer") from exc
-
-
-def _get_float_env(key: str, default: float | None = None, *, required: bool = False) -> float:
-    value = os.getenv(key)
-    if value is None:
-        if required and default is None:
-            raise ConfigurationError(f"Environment variable {key} must be set")
-        if default is None:
-            raise ConfigurationError(f"Environment variable {key} is missing and no default provided")
-        return default
-    try:
-        return float(value)
-    except ValueError as exc:
-        raise ConfigurationError(f"Environment variable {key} must be numeric") from exc
 
 
 BEDROCK_MODEL_ID = _get_env("BEDROCK_MODEL_ID", "anthropic.claude-3-sonnet-20240229-v1:0")
@@ -541,7 +509,7 @@ def _reserve_daily_summary() -> None:
         )
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-            raise ExternalServiceError("本日の要約生成の上限に達しました。翌日以降にお試しください。") from exc
+            raise DailySummaryLimitExceeded("Daily summary limit reached") from exc
         raise
 
 

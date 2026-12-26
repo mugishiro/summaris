@@ -1,0 +1,92 @@
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from backend.lambdas.monitor import handler as monitor
+from backend.tools.inspect_dlq import classify
+
+NOW = 1_800_000_000
+URL = "https://example.com/news.xml"
+
+
+def test_checks_scan_all_pages_and_ignore_expired_pending():
+    articles = Mock()
+    articles.scan.side_effect = [
+        {"Items": [{"pk": "SOURCE#old", "expires_at": NOW, "detail_status": "pending"}],
+         "LastEvaluatedKey": {"pk": "SOURCE#old"}},
+        {"Items": [{"pk": "SOURCE#bbc", "created_at": NOW - 30, "detail_status": "pending",
+                    "detail_requested_at": NOW - 1200}]},
+    ]
+    status = Mock()
+    status.get_item.side_effect = [
+        {"Item": {"checked_at": NOW - 5, "latest_published_at": NOW - 86401, "deferred": 4}},
+        {},
+    ]
+    report = monitor.check_pipeline(articles, status, {"bbc": URL, "old": URL}, 0, 120, NOW)
+    assert report["feeds"]["bbc"]["deferred"] == 4
+    assert report["issues"] == ["dlq:120", "overdue:1", "stale_feed:bbc", "no_ingestion:old", "no_check:old"]
+    assert articles.scan.call_args.kwargs["ExclusiveStartKey"] == {"pk": "SOURCE#old"}
+
+
+def test_status_change_recovery_and_persistent_queue(news_db):
+    from backend.lambdas.dispatcher import handler as dispatcher
+    sns = Mock()
+    def send(issues, queue=0):
+        report = {"issues": issues, "queue": queue}
+        return monitor.notify(report, dispatcher.status_table, sns, "topic", NOW)
+
+    assert not send([])["notified"]
+    assert send(["dlq:120"])["notified"]
+    assert not send(["dlq:120"])["notified"]
+    assert send(["dlq:121"])["notified"]
+    assert send([], 1)["notified"]
+    assert "recovered" in sns.publish.call_args.kwargs["Subject"]
+    assert send([], 2)["issues"] == ["queue_nonempty_twice"]
+    assert sns.publish.call_count == 4
+
+
+def test_notification_failure_does_not_advance_state():
+    status, sns = Mock(), Mock()
+    status.get_item.return_value = {}
+    sns.publish.side_effect = RuntimeError("publish failed")
+    with pytest.raises(RuntimeError, match="publish failed"):
+        monitor.notify({"issues": ["no_check:bbc"]}, status, sns, "topic", NOW)
+    status.put_item.assert_not_called()
+
+
+def test_dlq_review_uses_publication_date_and_never_assumes_freshness():
+    item = {"id": "bbc-1", "link": URL, "published_at": "2026-01-01T09:00:00+09:00"}
+    body = {"item": item, "source": {"id": "bbc"}, "request_context": {"reason": "ingest"}}
+    message = {"Body": json.dumps(body)}
+    assert classify(message, 1767225600)[2] == "review"
+    assert classify(message, 1767225600 + 172800)[2] == "expired"
+    assert classify({"Body": "{}"}, NOW)[2] == "manual_review"
+
+
+def test_public_probe_checks_both_page_and_list(monkeypatch):
+    from io import BytesIO
+
+    requests = []
+
+    def fetch(url, timeout):
+        requests.append(url)
+        response = BytesIO(b'<script src="/_next/asset.js">' if url.endswith("/") else b'{"clusters":[]}')
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(monitor.urllib.request, "urlopen", fetch)
+    with pytest.raises(RuntimeError, match="Empty public"):
+        monitor.check_public_site("https://example.com")
+    assert requests == ["https://example.com/", "https://example.com/api/clusters?limit=1"]
+
+
+def test_dlq_inventory_is_bounded_and_never_deletes_or_redrives():
+    from backend.tools.inspect_dlq import inspect
+
+    sqs = Mock()
+    message = {"MessageId": "m1", "Body": "{}"}
+    sqs.receive_message.side_effect = [{"Messages": [message]}, {"Messages": [message]}]
+    assert inspect(sqs, "dlq", 2, NOW) == [("unknown", "", "manual_review")]
+    assert [call[0] for call in sqs.mock_calls] == ["receive_message", "receive_message"]
+    assert sqs.receive_message.call_args.kwargs["VisibilityTimeout"] == 60

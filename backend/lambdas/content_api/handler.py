@@ -24,9 +24,11 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 try:
+    from backend.lambdas.shared.feeds import NHK_FEED
     from backend.lambdas.shared.url import ensure_source_link
     from backend.lambdas.shared.detail import mark_failed
 except ModuleNotFoundError:
+    from shared.feeds import NHK_FEED
     from shared.url import ensure_source_link
     from shared.detail import mark_failed
 
@@ -60,8 +62,8 @@ SOURCE_CATALOG: Dict[str, Dict[str, Any]] = {
     "nhk-news": {
         "id": "nhk-news",
         "name": "NHK News",
-        "url": "https://www3.nhk.or.jp/news/",
-        "feed_url": "https://www3.nhk.or.jp/rss/news/cat0.xml",
+        "url": "https://news.web.nhk/newsweb/",
+        "feed_url": NHK_FEED,
         "default_topics": ["国内", "社会"],
     },
     "bbc-world": {
@@ -518,12 +520,13 @@ def _start_detail_generation(
     return True, request_id
 
 
-def _response(status_code: int, body: Any) -> Dict[str, Any]:
+def _response(status_code: int, body: Any, *, cache_list: bool = False) -> Dict[str, Any]:
     return {
         "statusCode": status_code,
         "headers": {
             "Content-Type": "application/json",
             "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "public, max-age=0, s-maxage=30" if cache_list else "no-store",
         },
         "body": json.dumps(body, ensure_ascii=False),
     }
@@ -618,7 +621,7 @@ def handle(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
         except Exception as exc:  # pylint: disable=broad-except
             LOGGER.exception("Failed to load clusters: %s", exc)
             return _response(500, {"message": "Failed to load clusters"})
-        return _response(200, {"clusters": clusters})
+        return _response(200, {"clusters": clusters}, cache_list=method == "GET")
 
     if len(path_segments) == 2 and path_segments[0] == "clusters":
         cluster_id = path_segments[1]

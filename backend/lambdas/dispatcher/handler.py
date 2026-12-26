@@ -19,8 +19,12 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 try:
     from backend.lambdas.shared.url import ensure_source_link, normalize_url
+    from backend.lambdas.shared import backlog
+    from backend.lambdas.shared.feeds import resolve_feed_url as _resolve_feed_url
 except ModuleNotFoundError:
+    from shared import backlog
     from shared.url import ensure_source_link, normalize_url
+    from shared.feeds import resolve_feed_url as _resolve_feed_url
 
 
 LOGGER = logging.getLogger(__name__)
@@ -31,27 +35,6 @@ FEED_USER_AGENT = os.getenv("DISPATCHER_FEED_USER_AGENT", "news-summary-dispatch
 SUMMARY_TABLE_NAME = os.getenv("SUMMARY_TABLE_NAME", "")
 STATUS_TABLE_NAME = os.getenv("SOURCE_STATUS_TABLE", "")
 MAX_NEW_ITEMS = 20
-
-KNOWN_FEEDS = {
-    "www.bbc.com": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "bbc.com": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "www.bbc.co.uk": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "bbc.co.uk": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "www3.nhk.or.jp": "https://www3.nhk.or.jp/rss/news/cat0.xml",
-    "www.nhk.or.jp": "https://www3.nhk.or.jp/rss/news/cat0.xml",
-    "www.aljazeera.com": "https://www.aljazeera.com/xml/rss/all.xml",
-    "aljazeera.com": "https://www.aljazeera.com/xml/rss/all.xml",
-    "www.dw.com": "https://rss.dw.com/rdf/rss-en-world",
-    "dw.com": "https://rss.dw.com/rdf/rss-en-world",
-    "www.elpais.com": "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada",
-    "elpais.com": "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada",
-    "www.straitstimes.com": "https://www.straitstimes.com/news/world/rss.xml",
-    "straitstimes.com": "https://www.straitstimes.com/news/world/rss.xml",
-    "timesofindia.indiatimes.com": "https://timesofindia.indiatimes.com/rssfeedstopstories.cms",
-    "www.timesofindia.indiatimes.com": "https://timesofindia.indiatimes.com/rssfeedstopstories.cms",
-    "www.allafrica.com": "https://allafrica.com/tools/headlines/rdf/latest/headlines.rdf",
-    "allafrica.com": "https://allafrica.com/tools/headlines/rdf/latest/headlines.rdf",
-}
 
 sqs = boto3.client("sqs")
 dynamodb = boto3.resource("dynamodb")
@@ -73,23 +56,6 @@ def _send_message(event: Dict[str, Any]) -> Dict[str, Any]:
         "message_id": response.get("MessageId"),
         "sequence_number": response.get("SequenceNumber"),
     }
-
-
-def _resolve_feed_url(article_url: str | None, endpoint_url: str | None) -> str | None:
-    if endpoint_url and any(endpoint_url.lower().endswith(ext) for ext in (".xml", ".rss", ".atom", ".rdf")):
-        return endpoint_url
-
-    candidate = endpoint_url
-    if article_url:
-        parsed = urlparse(article_url)
-        netloc = parsed.netloc.lower()
-        override = KNOWN_FEEDS.get(netloc)
-        if override and (
-            not candidate
-            or not any(candidate.lower().endswith(ext) for ext in (".xml", ".rss", ".atom", ".rdf"))
-        ):
-            candidate = override
-    return candidate
 
 
 def _local_tag(tag: str) -> str:
@@ -192,6 +158,33 @@ def _known_ids(source_id: str, items: list) -> set[str]:
     return known
 
 
+def _add_entries(candidates, entries, source_id, feed_url, direct, now):
+    latest = 0
+    for entry in entries:
+        if not entry.get("link") or (not direct and entry["link"] == feed_url):
+            continue
+        if not direct and entry.get("published_at"):
+            # Don't re-import old articles once their 48h table records expire.
+            timestamp = int(datetime.fromisoformat(entry["published_at"]).timestamp())
+            latest = max(latest, timestamp)
+            if timestamp <= now - backlog.MAX_AGE_SECONDS:
+                continue
+        item = _build_item(source_id, entry)
+        if entry.get("rss_excerpt"):
+            item["rss_excerpt"] = entry["rss_excerpt"]
+        candidates.setdefault(item["id"], item)
+    return latest
+
+
+def _feed_headers(previous, event, now):
+    interval = int(event.get("threshold_seconds") or 86400)
+    if event.get("force_fetch") or now - int(previous.get("fetched_at", 0)) >= interval:
+        return {}
+    return {header: previous[field] for field, header in (
+        ("etag", "If-None-Match"), ("last_modified", "If-Modified-Since")
+    ) if previous.get(field)}
+
+
 def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     result = {**event, "enqueued": False, "messages_enqueued": 0, "duplicates_skipped": 0}
     if not event.get("should_fetch", True):
@@ -208,38 +201,24 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         entries = [event["item"]]
     elif feed_url:
         checkpoint = {"pk": f"SOURCE#{source_id}", "sk": f"FEED#{feed_url}"}
-        headers = {}
-        if status_table and not event.get("force_fetch"):
-            previous = status_table.get_item(Key=checkpoint).get("Item", {})
-            interval = int(event.get("threshold_seconds") or 86400)
-            if now - int(previous.get("fetched_at", 0)) < interval:
-                if previous.get("etag"):
-                    headers["If-None-Match"] = previous["etag"]
-                if previous.get("last_modified"):
-                    headers["If-Modified-Since"] = previous["last_modified"]
-        entries, metadata = _fetch_feed_entries(feed_url, headers)
+        previous = status_table.get_item(Key=checkpoint, ConsistentRead=True).get("Item", {}) if status_table else {}
+        entries, metadata = _fetch_feed_entries(feed_url, _feed_headers(previous, event, now))
         if entries is None:
-            LOGGER.info("Feed unchanged source=%s", source_id)
-            return {**result, "unchanged": True}
+            result["unchanged"] = True
+            entries = []
     else:
         raise ValueError("A feed endpoint or explicit item link is required")
 
-    candidates = {}
-    for entry in entries:
-        if not entry.get("link") or (not direct and entry["link"] == feed_url):
-            continue
-        if not direct and entry.get("published_at"):
-            # Don't re-import old articles once their 48h table records expire.
-            if datetime.fromisoformat(entry["published_at"]).timestamp() < now - 172800:
-                continue
-        item = _build_item(source_id, entry)
-        if entry.get("rss_excerpt"):
-            item["rss_excerpt"] = entry["rss_excerpt"]
-        candidates.setdefault(item["id"], item)
+    pending = backlog.load_deferred(status_table, source_id, now) if checkpoint else {}
+    candidates = pending.copy()
+    latest = _add_entries(candidates, entries, source_id, feed_url, direct, now)
     known = _known_ids(source_id, list(candidates.values()))
     new = [item for key, item in candidates.items() if key not in known]
     result.update(feed_url=feed_url, duplicates_skipped=len(known))
-    for item in new[:MAX_NEW_ITEMS]:
+    selected, overflow = new[:MAX_NEW_ITEMS], new[MAX_NEW_ITEMS:]
+    if checkpoint:
+        backlog.defer(status_table, source_id, overflow, pending, now)
+    for item in selected:
         message = _send_message({
             "source": event["source"], "endpoint": {"url": feed_url}, "item": item,
             "request_context": {"reason": "ingest", "source_id": source_id},
@@ -249,16 +228,22 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         result["messages_enqueued"] += 1
         LOGGER.info("Enqueued source=%s item=%s message_id=%s", source_id, item["id"], message["message_id"])
 
-    # Never advance validators before every send succeeds. A capped feed must
-    # be checked again even when the upstream ETag has not changed.
+
+    result["deferred"] = len(overflow)
     if status_table and checkpoint:
+        backlog.acknowledge(status_table, source_id, pending.keys() & (known | {x["id"] for x in selected}))
+        # Keep the last full fetch time across 304 responses. The next run
+        # must still drain saved articles even when the feed is unchanged.
+        state = previous if result.get("unchanged") else {
+            **checkpoint, **(metadata if not overflow else {}), "fetched_at": now,
+            "entries": len(entries), "latest_published_at": latest,
+        }
         status_table.put_item(Item={
-            **checkpoint, **(metadata if len(new) <= MAX_NEW_ITEMS else {}),
-            "fetched_at": now, "expires_at": now + 172800,
-            "entries": len(entries), "enqueued": result["messages_enqueued"],
+            **checkpoint, **state, "checked_at": now, "expires_at": now + backlog.MAX_AGE_SECONDS,
+            "enqueued": len(selected), "deferred": len(overflow),
         })
     LOGGER.info("Feed source=%s entries=%d known=%d sent=%d deferred=%d",
-                source_id, len(entries), len(known), result["messages_enqueued"], max(0, len(new) - MAX_NEW_ITEMS))
+                source_id, len(entries), len(known), len(selected), len(overflow))
     return result
 
 

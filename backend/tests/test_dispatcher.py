@@ -143,3 +143,62 @@ def test_capped_feed_does_not_cache_validators(news_db, monkeypatch):
     event = {"source": {"id": "bbc-world"}, "endpoint": {"url": "https://example.com/rss.xml"}}
     assert dispatcher.handle(event, None)["messages_enqueued"] == 20
     assert "etag" not in dispatcher.status_table.scan()["Items"][0]
+
+
+def test_deferred_articles_survive_feed_rotation_and_failed_sends(news_db, monkeypatch):
+    items = [{"link": f"https://example.com/{i}", "title": str(i), "rss_excerpt": "excerpt"}
+             for i in range(23)]
+    event = {"source": {"id": "bbc-world"}, "endpoint": {"url": "https://example.com/rss.xml"}}
+    delivered = []
+
+    def send(payload):
+        delivered.append(payload["item"])
+        return {"message_id": "ok"}
+
+    monkeypatch.setattr(dispatcher, "_send_message", send)
+    monkeypatch.setattr(dispatcher, "_fetch_feed_entries", lambda *args: (items, {"etag": "old"}))
+    assert dispatcher.handle(event, None)["deferred"] == 3
+    pending = dispatcher.backlog.load_deferred(dispatcher.status_table, "bbc-world", 0)
+    assert [item["title"] for item in pending.values()] == ["20", "21", "22"]
+    stored = list(pending)[1]
+    news_db.put_item(Item={"pk": "SOURCE#bbc-world", "sk": "ITEM#" + stored})
+    monkeypatch.setattr(dispatcher, "_fetch_feed_entries", lambda *args: (None, {}))
+
+    def unavailable(payload):
+        raise RuntimeError("no queue")
+
+    monkeypatch.setattr(dispatcher, "_send_message", unavailable)
+    with pytest.raises(RuntimeError, match="no queue"):
+        dispatcher.handle(event, None)
+    assert dispatcher.backlog.load_deferred(dispatcher.status_table, "bbc-world", 0) == pending
+
+    monkeypatch.setattr(dispatcher, "_send_message", send)
+    assert dispatcher.handle(event, None)["messages_enqueued"] == 2
+    assert [x["title"] for x in delivered[-2:]] == ["20", "22"]
+    assert delivered[-1]["rss_excerpt"] == "excerpt"
+    assert not dispatcher.backlog.load_deferred(dispatcher.status_table, "bbc-world", 0)
+
+
+def test_backlog_preserves_priority_across_pages_and_excludes_expired(news_db):
+    backlog = dispatcher.backlog
+    table = dispatcher.status_table
+    entries = [{"id": f"test-{i}", "rss_excerpt": "x" * 8000} for i in range(140)]
+    backlog.defer(table, "test", entries, {}, 100)
+    assert list(backlog.load_deferred(table, "test", 200)) == [item["id"] for item in entries]
+    assert not backlog.load_deferred(table, "test", 100 + 172800)
+
+
+def test_old_feed_recorded_for_health_check(news_db, monkeypatch):
+    monkeypatch.setattr(dispatcher, "_fetch_feed_entries", lambda *args: ([
+        {"link": "https://example.com/old", "published_at": "2000-01-01T00:00:00+00:00"}
+    ], {}))
+    event = {"source": {"id": "nhk-news"}, "endpoint": {"url": "https://example.com/rss.xml"}}
+    assert dispatcher.handle(event, None)["messages_enqueued"] == 0
+    assert dispatcher.status_table.scan()["Items"][0]["latest_published_at"] == 946684800
+
+
+def test_nhk_feed_shared_between_dispatcher_and_collector():
+    from backend.lambdas.collector import handler as collector
+    for resolve in [collector._resolve_feed_url, dispatcher._resolve_feed_url]:
+        for host in ["www3.nhk.or.jp", "news.web.nhk"]:
+            assert resolve(f"https://{host}/news/", None) == "https://news.web.nhk/n-data/conf/na/rss/cat0.xml"

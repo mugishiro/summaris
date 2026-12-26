@@ -15,10 +15,12 @@ from botocore.exceptions import BotoCoreError, ClientError
 try:
     from backend.lambdas.collector import handler as collector
     from backend.lambdas.postprocess import handler as postprocess
+    from backend.lambdas.shared.exceptions import DailySummaryLimitExceeded
     from backend.lambdas.shared.detail import mark_failed
 except ModuleNotFoundError:
     import collector
     import postprocess
+    from shared.exceptions import DailySummaryLimitExceeded
     from shared.detail import mark_failed
 
 
@@ -53,6 +55,12 @@ def _invoke_lambda(function_arn: str, payload: Dict[str, Any]) -> Dict[str, Any]
     body = raw_payload.read() if raw_payload else b""
 
     if function_error:
+        try:
+            error = json.loads(body)
+        except (ValueError, UnicodeError):
+            error = {}
+        if isinstance(error, dict) and error.get("errorType") == DailySummaryLimitExceeded.__name__:
+            raise DailySummaryLimitExceeded("Daily summary limit reached")
         message = body.decode("utf-8", errors="replace")[:512]
         LOGGER.error("Lambda %s reported an error: %s", function_arn, message)
         raise RuntimeError(f"Lambda {function_arn} failed: {message}")
@@ -190,7 +198,7 @@ def _run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
     except Exception as exc:
         LOGGER.exception("%s failed for item=%s", step, payload.get("item", {}).get("id"))
         if detail and attempt:
-            reason = "daily_limit" if "本日の要約生成の上限" in str(exc) else f"{step}_failed"
+            reason = "daily_limit" if isinstance(exc, DailySummaryLimitExceeded) else f"{step}_failed"
             if _mark_detail_failure(payload, reason):
                 if reason != "daily_limit":
                     _publish_alert(f"Detail generation failed at {step} for {key}")

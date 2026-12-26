@@ -11,6 +11,7 @@ python3 -m pip install -r backend/requirements-dev.txt
 python3 backend/package_lambdas.py
 python3 -m pytest backend/tests -q
 npm ci --prefix frontend
+npm run typecheck --prefix frontend
 npm test --prefix frontend
 npm run build:static --prefix frontend
 (cd frontend && npx playwright install --only-shell chromium)
@@ -24,7 +25,11 @@ terraform workspace select -or-create prod
 terraform plan -var-file=prod.tfvars -out=prod.tfplan
 terraform apply prod.tfplan
 
-aws s3 sync ../../../../dist/frontend/ "s3://$(terraform output -raw static_frontend_bucket)/"
+bucket="$(terraform output -raw static_frontend_bucket)"
+aws s3 sync ../../../../dist/frontend/_next/ "s3://$bucket/_next/" \
+  --cache-control "public,max-age=31536000,immutable"
+aws s3 sync ../../../../dist/frontend/ "s3://$bucket/" --exclude "_next/*" \
+  --cache-control "public,max-age=0,must-revalidate"
 aws cloudfront create-invalidation \
   --distribution-id "$(terraform output -raw static_frontend_distribution_id)" \
   --paths '/*'
@@ -48,11 +53,11 @@ The backfill uses the same daily translation budget as ingestion. It changes onl
 
 Keep the production Terraform state and configuration backed up securely; state files and credentials are intentionally ignored by Git. Do not reuse a saved plan after rebuilding Lambda ZIPs; generate a new plan so the package hashes match the deployed code. The standard `npm run build` still builds the SSR app, while `build:static` builds an isolated copy and writes the deployable site to `dist/frontend`.
 
-GitHub Actions runs backend tests with test credentials, mocked API client tests, a static frontend build, Playwright tests of that export, and Terraform format/validation checks. Browser tests intercept all network requests locally. Set `TEST_CONTENT_API_URL` explicitly to run the additional live API integration tests shown above.
+GitHub Actions runs backend tests with test credentials, mocked API client tests, a TypeScript check including tests, a static frontend build, Playwright tests of that export, and Terraform format/validation checks. Browser tests intercept all network requests locally. Set `TEST_CONTENT_API_URL` explicitly to run the additional live API integration tests shown above.
 
 ## Sources (Polling Interval)
 - BBC World News (every 6 hours)
-- NHK News (every 6 hours)
+- [NHK News](https://news.web.nhk/n-data/conf/na/rss/cat0.xml) (every 6 hours)
 - Al Jazeera English (every 6 hours)
 - Deutsche Welle (every 6 hours)
 - EL PAIS (every 6 hours)
@@ -68,9 +73,14 @@ EventBridge Scheduler runs each source every six hours. Step Functions runs a si
 Dispatcher task with up to two retries. Dispatcher uses conditional GET with ETag
 and Last-Modified when available, with an unconditional refresh after 24 hours.
 It parses RSS, RDF and Atom, normalizes links, checks IDs in DynamoDB batches
-and enqueues at most 20 new articles per source per run. A capped feed is checked
-again without validators. Dated entries older than 48 hours are ignored.
-Empty feeds produce no articles. HTTP and XML failures are retried.
+and enqueues at most 20 articles per source per run. Overflow goes into the
+source status table under `DEFERRED#<article-id>`, including the feed excerpt.
+The next run considers older pending batches first, including on a 304 or
+an empty feed. It removes a temporary record after SQS accepts the article
+or a consistent read confirms it is stored. Entries expire 48 hours after
+publication, or after first deferral for undated entries. An ongoing arrival
+rate above 20 per interval can still leave articles unprocessed at expiry.
+HTTP and XML failures are retried.
 
 SQS delivers one article per invocation of Queue Worker. The worker package
 includes collector and postprocess as local Python modules. It fetches article
@@ -92,7 +102,12 @@ CloudFront serves the static Next.js 15 export from S3. The entry point is
 `frontend/components/static-news-page.tsx`. CloudFront rewrites
 `/api/cluster/{id}/detail` to `/clusters/{id}/summaries` on API Gateway.
 The Content API scans the short-lived table for lists and uses GetItem for
-individual articles. IDs contain the source ID and a final URL digest.
+individual articles. Successful GET requests to `/api/clusters` are cached
+at CloudFront for up to 30 seconds, separated by the `limit` query parameter.
+Detail GETs and generation POSTs bypass this cache. The day filters group by
+collection date. The list labels publication time when available and falls
+back to a labelled collection time. The article view distinguishes both.
+IDs contain the source ID and a final URL digest.
 The `bodySource` field identifies article text (`article`), a feed excerpt
 (`rss`), an unavailable body (`headline_only`) or uncertain legacy data
 (`unknown`). The UI labels excerpts and links headline-only entries directly
@@ -106,18 +121,36 @@ Nova must finish normally and return complete JSON with a nonempty
 original article expiry unchanged. A cached summary is available only while
 its article is still published.
 Generation failures can be retried after 30 seconds, or at 00:00 UTC for the
-daily quota. A pending attempt can be replaced after 15 minutes. The browser
+daily quota. The worker uses the Lambda error type
+`DailySummaryLimitExceeded` to distinguish this case from transient failures.
+A pending attempt can be replaced after 15 minutes. The browser
 polls the open article while visible with delays of 1, 2, 4, 8 and then 10 seconds.
 
 ### Verification and operations
 
-Run `python3 backend/tools/check_pipeline.py` with read-only AWS access to
-check queue sizes, overdue requests and the latest ingestion for each enabled
-source. The tool exits with status 1 if the DLQ is nonempty, a pending job is
-overdue or a source has no new articles within 24 hours. It does not consume
-messages or create recurring resources.
+The production example enables `enable_pipeline_monitor`. EventBridge calls
+the monitor Lambda every hour at minute 45. It checks the public page and
+list API, pending summaries, queue counts and timestamps by source. A stale
+feed or ingestion older than 24 hours raises an issue. Undated feeds rely on
+ingestion and check times. Two consecutive nonempty raw-queue readings also
+raise an issue. The monitor cannot consume messages or invoke Bedrock.
 
-Run `python3 backend/package_lambdas.py --only dispatcher --only queue_worker --only content_api --only summarizer`
+Check `/aws/lambda/prod-news-monitor` in CloudWatch Logs for the latest report
+(14-day retention). The monitor stores its last issue list under
+`MONITOR / PIPELINE` and publishes changes, recovery and check failures to
+the existing alert SNS topic. Logs provide history. Email delivery requires
+an explicitly configured and confirmed subscription. The optional dashboard
+and metric alarms use the separate `enable_monitoring` setting.
+
+Run `python3 backend/tools/check_pipeline.py` to check current queue sizes,
+article status and feed freshness without writing to AWS. A nonzero exit
+indicates issues. To inspect failed deliveries, run
+`python3 backend/tools/inspect_dlq.py --limit 120`. It receives a bounded
+sample, hiding each sampled message for 60 seconds. It never deletes or
+redrives messages. Check the article ID, publication time and worker logs
+before retrying. Do not replay expired articles or permanent access denials.
+
+Run `python3 backend/package_lambdas.py --only dispatcher --only queue_worker --only content_api --only summarizer --only monitor`
 to rebuild the active functions. Rebuild the worker
 whenever collector, postprocess or a shared helper changes. Build all packages
 for a fresh checkout. Check the production workspace, save a backup of the

@@ -1,14 +1,4 @@
-"""
-Collector Lambda (Fetch step).
-
-Responsibilities:
-- Receive a single RSS feed URL and metadata.
-- Download the feed/article payload.
-- Emit normalized article JSON to the Step Functions state machine.
-
-This is a PoC implementation; network access, retries, and error handling should
-be reviewed before production use.
-"""
+"""Fetch article text and fall back to a feed excerpt when available."""
 from __future__ import annotations
 
 import json
@@ -24,6 +14,12 @@ from html.parser import HTMLParser
 from typing import Any, Dict
 
 
+try:
+    from backend.lambdas.shared.feeds import resolve_feed_url as _resolve_feed_url
+except ModuleNotFoundError:
+    from shared.feeds import resolve_feed_url as _resolve_feed_url
+
+
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
 
@@ -31,26 +27,6 @@ USER_AGENT = "news-summary-collector/0.1"
 FEED_USER_AGENT = os.getenv("COLLECTOR_FEED_USER_AGENT", USER_AGENT)
 MAX_ARTICLE_BYTES = int(os.getenv("MAX_ARTICLE_BYTES", "200000"))
 
-KNOWN_FEEDS: Dict[str, str] = {
-    "www.bbc.com": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "bbc.com": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "www.bbc.co.uk": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "bbc.co.uk": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "www3.nhk.or.jp": "https://www3.nhk.or.jp/rss/news/cat0.xml",
-    "www.nhk.or.jp": "https://www3.nhk.or.jp/rss/news/cat0.xml",
-    "www.aljazeera.com": "https://www.aljazeera.com/xml/rss/all.xml",
-    "aljazeera.com": "https://www.aljazeera.com/xml/rss/all.xml",
-    "www.dw.com": "https://rss.dw.com/rdf/rss-en-world",
-    "dw.com": "https://rss.dw.com/rdf/rss-en-world",
-    "www.elpais.com": "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada",
-    "elpais.com": "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada",
-    "www.straitstimes.com": "https://www.straitstimes.com/news/world/rss.xml",
-    "straitstimes.com": "https://www.straitstimes.com/news/world/rss.xml",
-    "timesofindia.indiatimes.com": "https://timesofindia.indiatimes.com/rssfeedstopstories.cms",
-    "www.timesofindia.indiatimes.com": "https://timesofindia.indiatimes.com/rssfeedstopstories.cms",
-    "www.allafrica.com": "https://allafrica.com/tools/headlines/rdf/latest/headlines.rdf",
-    "allafrica.com": "https://allafrica.com/tools/headlines/rdf/latest/headlines.rdf",
-}
 LD_JSON_RE = re.compile(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', re.IGNORECASE | re.DOTALL)
 ARTICLE_TYPES = {"Article", "NewsArticle", "ReportageNewsArticle", "AnalysisNewsArticle", "LiveBlogPosting"}
 BBC_TEXT_BLOCK_RE = re.compile(r'<div[^>]+data-component=["\']text-block["\'][^>]*>(.*?)</div>', re.IGNORECASE | re.DOTALL)
@@ -325,23 +301,6 @@ def _normalise_url(url: str | None) -> str:
     netloc = parsed.netloc.lower().lstrip("www.")
     path = parsed.path.rstrip("/")
     return f"{netloc}{path}"
-
-
-def _resolve_feed_url(article_url: str, endpoint_url: str | None) -> str | None:
-    # Prefer explicitly provided endpoint if it looks like a feed.
-    if endpoint_url and any(endpoint_url.lower().endswith(ext) for ext in (".xml", ".rss", ".atom", ".rdf")):
-        return endpoint_url
-
-    candidate = endpoint_url
-
-    parsed_article = urlparse(article_url)
-    netloc = parsed_article.netloc.lower()
-
-    override = KNOWN_FEEDS.get(netloc)
-    if override and (not candidate or not any(candidate.lower().endswith(ext) for ext in (".xml", ".rss", ".atom", ".rdf"))):
-        candidate = KNOWN_FEEDS.get(netloc, candidate)
-
-    return candidate
 
 
 def _fetch_feed_entry_text(feed_url: str | None, target_link: str) -> str | None:

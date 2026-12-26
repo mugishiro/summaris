@@ -305,6 +305,8 @@ data "aws_iam_policy_document" "lambda_inline" {
     sid    = "SourceStatusAccess"
     effect = "Allow"
     actions = [
+      "dynamodb:Query",
+      "dynamodb:BatchWriteItem",
       "dynamodb:GetItem",
       "dynamodb:UpdateItem",
       "dynamodb:PutItem"

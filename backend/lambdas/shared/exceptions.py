@@ -9,3 +9,7 @@ class ConfigurationError(RuntimeError):
 
 class ExternalServiceError(RuntimeError):
     """Raised when downstream services return recoverable errors."""
+
+
+class DailySummaryLimitExceeded(ExternalServiceError):
+    """The shared daily budget has been consumed."""

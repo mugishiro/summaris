@@ -64,6 +64,26 @@ resource "aws_cloudfront_cache_policy" "content_api" {
   }
 }
 
+# Only successful list responses opt into a shared cache using s-maxage.
+resource "aws_cloudfront_cache_policy" "article_list" {
+  count       = var.enable_static_frontend ? 1 : 0
+  name        = "${local.project_prefix}-article-list"
+  default_ttl = 0
+  min_ttl     = 0
+  max_ttl     = 30
+
+  parameters_in_cache_key_and_forwarded_to_origin {
+    enable_accept_encoding_brotli = true
+    enable_accept_encoding_gzip   = true
+    cookies_config { cookie_behavior = "none" }
+    headers_config { header_behavior = "none" }
+    query_strings_config {
+      query_string_behavior = "whitelist"
+      query_strings { items = ["limit"] }
+    }
+  }
+}
+
 resource "aws_cloudfront_origin_request_policy" "content_api" {
   count = var.enable_static_frontend ? 1 : 0
   name  = "${local.project_prefix}-api-request"
@@ -87,9 +107,6 @@ resource "aws_cloudfront_distribution" "frontend_static" {
     domain_name              = aws_s3_bucket.frontend_static[0].bucket_regional_domain_name
     origin_id                = "static-site"
     origin_access_control_id = aws_cloudfront_origin_access_control.frontend_static[0].id
-    s3_origin_config {
-      origin_access_identity = ""
-    }
   }
 
   origin {
@@ -111,6 +128,21 @@ resource "aws_cloudfront_distribution" "frontend_static" {
     cached_methods         = ["GET", "HEAD"]
     compress               = true
     cache_policy_id        = aws_cloudfront_cache_policy.frontend_static[0].id
+  }
+
+  # Must precede /api/* so detail polling and POSTs retain their no-cache policy.
+  ordered_cache_behavior {
+    path_pattern           = "/api/clusters"
+    target_origin_id       = "content-api"
+    viewer_protocol_policy = "https-only"
+    allowed_methods        = ["GET", "HEAD", "OPTIONS"]
+    cached_methods         = ["GET", "HEAD"]
+    compress               = true
+    cache_policy_id        = aws_cloudfront_cache_policy.article_list[0].id
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.content_api_path[0].arn
+    }
   }
 
   ordered_cache_behavior {

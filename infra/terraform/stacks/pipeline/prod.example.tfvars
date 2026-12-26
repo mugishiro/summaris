@@ -32,7 +32,7 @@ scheduler_sources = [
     id                  = "nhk-news"
     name                = "NHK News"
     schedule_expression = "rate(6 hours)"
-    endpoint            = { url = "https://www3.nhk.or.jp/rss/news/cat0.xml" }
+    endpoint            = { url = "https://news.web.nhk/n-data/conf/na/rss/cat0.xml" }
   },
   {
     id                  = "al-jazeera-english"
@@ -74,6 +74,7 @@ scheduler_sources = [
 
 enable_static_frontend              = true
 enable_monitoring                   = false
+enable_pipeline_monitor             = true
 enable_table_point_in_time_recovery = false
 summarizer_provider                 = "bedrock"
 bedrock_model_id                    = "apac.amazon.nova-micro-v1:0"
