@@ -27,6 +27,7 @@ export const clusterSummarySchema = z.object({
   id: z.string().min(1),
   headline: z.string().min(1),
   headlineJa: z.string().optional().nullable(),
+  bodySource: z.enum(['article', 'rss', 'headline_only', 'unknown']).optional(),
   summaryLong: summaryLongSchema,
   createdAt: optionalStringSchema,
   updatedAt: z.string().min(1),

@@ -1,10 +1,4 @@
-"""
-Postprocess Lambda (Store step).
-
-Takes summaries from the previous Step Functions state and persists metadata to
-DynamoDB / S3. For the PoC we simply write the summary record to DynamoDB and
-optionally archive the raw article body in S3.
-"""
+"""Persist feed metadata and generation results independently."""
 from __future__ import annotations
 
 import json
@@ -45,8 +39,8 @@ RAW_BUCKET = os.getenv("RAW_BUCKET_NAME")
 ENABLE_TITLE_TRANSLATION = os.getenv("ENABLE_TITLE_TRANSLATION", "true").lower() == "true"
 ENABLE_SUMMARY_TRANSLATION = os.getenv("ENABLE_SUMMARY_TRANSLATION", "true").lower() == "true"
 TITLE_TRANSLATION_PROVIDER = os.getenv("TITLE_TRANSLATION_PROVIDER", "cloudflare")
-TITLE_TRANSLATION_MODEL_ID = os.getenv("TITLE_TRANSLATION_MODEL_ID", "global.anthropic.claude-haiku-4-5-20251001-v1:0")
-MAX_DAILY_TITLE_TRANSLATIONS = int(os.getenv("MAX_DAILY_TITLE_TRANSLATIONS", "1000"))
+TITLE_TRANSLATION_MODEL_ID = os.getenv("TITLE_TRANSLATION_MODEL_ID", "apac.amazon.nova-lite-v1:0")
+MAX_DAILY_TITLE_TRANSLATIONS = int(os.getenv("MAX_DAILY_TITLE_TRANSLATIONS", "700"))
 SOURCE_STATUS_TABLE = os.getenv("SOURCE_STATUS_TABLE", "")
 TRANSLATE_REGION = os.getenv("TRANSLATE_REGION") or os.getenv("AWS_REGION")
 DETAIL_TTL_SECONDS = int(os.getenv("DETAIL_TTL_SECONDS", "43200"))
@@ -252,17 +246,11 @@ def _coerce_int(value: Any) -> int | None:
 
 
 def _load_existing_item(table, source_id: str, item_id: str) -> Dict[str, Any]:
-    try:
-        response = table.get_item(
-            Key={
-                "pk": f"SOURCE#{source_id}",
-                "sk": f"ITEM#{item_id}",
-            }
-        )
-        return response.get("Item") or {}
-    except (ClientError, BotoCoreError) as exc:
-        LOGGER.debug("Failed to load existing summary item for merge: %s", exc)
-        return {}
+    response = table.get_item(
+        Key={"pk": f"SOURCE#{source_id}", "sk": f"ITEM#{item_id}"},
+        ConsistentRead=True,
+    )
+    return response.get("Item") or {}
 
 
 def _resolve_detail_context(payload: Dict[str, Any]) -> tuple[bool, int | None, str]:
@@ -277,12 +265,7 @@ def _resolve_detail_context(payload: Dict[str, Any]) -> tuple[bool, int | None, 
 
 def _prepare_summary_payload(
     payload: Dict[str, Any],
-    existing_item: Dict[str, Any],
-    is_detail_invocation: bool,
 ) -> tuple[Dict[str, Any], str]:
-    existing_summaries = existing_item.get("summaries") or {}
-    existing_summary_long = (existing_summaries.get("summary_long") or "").strip()
-    existing_status = existing_item.get("detail_status")
 
     summaries_payload = dict(payload.get("summaries") or {})
     raw_summary_original = (summaries_payload.get("summary_long") or "").strip()
@@ -308,74 +291,7 @@ def _prepare_summary_payload(
             summary_long_value = SUMMARY_FALLBACK_MESSAGE
             summaries_for_store["summary_long"] = SUMMARY_FALLBACK_MESSAGE
 
-    if not is_detail_invocation:
-        if existing_status in {"ready", "stale"} and existing_summary_long:
-            summaries_for_store["summary_long"] = existing_summary_long
-            summary_long_value = existing_summary_long
-        else:
-            summary_long_value = ""
-            summaries_for_store.pop("summary_long", None)
-
     return summaries_for_store, summary_long_value
-
-
-def _build_summary_item(
-    *,
-    payload: Dict[str, Any],
-    existing_item: Dict[str, Any],
-    summaries_for_store: Dict[str, Any],
-    detail_ready: bool,
-    requested_at: int | None,
-    processed_link: str | None,
-    headline_translated: str | None,
-    now: int,
-) -> Dict[str, Any]:
-    existing_status = existing_item.get("detail_status")
-    existing_ready_at = _coerce_int(existing_item.get("detail_ready_at"))
-    existing_expires_at = _coerce_int(existing_item.get("detail_expires_at"))
-    existing_created_at = _coerce_int(existing_item.get("created_at"))
-    truncated_title = _truncate_title(payload["item"]["title"])
-
-    item_created_at = existing_created_at if existing_created_at else now
-    item: Dict[str, Any] = {
-        "pk": f"SOURCE#{payload['source']['id']}",
-        "sk": f"ITEM#{payload['item']['id']}",
-        "title": truncated_title,
-        "link": processed_link or payload["item"]["link"],
-        "summaries": summaries_for_store,
-        "metrics": payload.get("metrics", {}),
-        "created_at": item_created_at,
-        "updated_at": now,
-    }
-
-    published_at = payload["item"].get("published_at")
-    if published_at:
-        item["published_at"] = published_at
-    if SUMMARY_TTL_SECONDS > 0:
-        item["expires_at"] = now + SUMMARY_TTL_SECONDS
-
-    if headline_translated:
-        item["headline_translated"] = headline_translated
-        item["headline_translation_hash"] = title_hash(payload["item"]["title"])
-
-    if detail_ready:
-        item["detail_status"] = "ready"
-        item["detail_ready_at"] = now
-        if DETAIL_TTL_SECONDS > 0:
-            item["detail_expires_at"] = now + DETAIL_TTL_SECONDS
-    else:
-        if existing_status == "ready" and existing_ready_at:
-            item["detail_status"] = "ready"
-            item["detail_ready_at"] = existing_ready_at
-            if existing_expires_at:
-                item["detail_expires_at"] = existing_expires_at
-        else:
-            item["detail_status"] = "partial"
-
-    if requested_at is not None:
-        item["detail_requested_at"] = requested_at
-
-    return item
 
 
 def put_summary(payload: Dict[str, Any]) -> None:
@@ -383,42 +299,77 @@ def put_summary(payload: Dict[str, Any]) -> None:
         raise RuntimeError("SUMMARY_TABLE_NAME must be configured")
     table = dynamodb.Table(TABLE_NAME)
     source_id = payload["source"]["id"]
-    item_id = payload["item"]["id"]
-    existing_item = _load_existing_item(table, source_id, item_id)
-    is_detail_invocation, requested_at, _reason = _resolve_detail_context(payload)
+    article = payload["item"]
+    key = {"pk": f"SOURCE#{source_id}", "sk": f"ITEM#{article['id']}"}
+    detail, requested_at, _ = _resolve_detail_context(payload)
+    attempt = (payload.get("request_context") or {}).get("request_id")
     now = int(time.time())
 
-    processed_link = ensure_source_link(payload["source"]["id"], payload["item"]["link"])
-    if processed_link:
-        payload["item"]["link"] = processed_link
+    # A detail job owns only the summary fields. Feed redeliveries can update
+    # metadata but must not reset an in-progress or completed summary.
+    existing = {} if detail and attempt else _load_existing_item(table, source_id, article["id"])
+    values = {":now": now}
+    updates = ["updated_at = :now"]
+    options = {}
+    remove = []
+    if not (detail and attempt):
+        link = ensure_source_link(source_id, article["link"]) or article["link"]
+        title = article["title"]
+        translation = cached_translation(existing, title) or _translate_headline(title)
+        fields = {"title": _truncate_title(title), "link": link, "metrics": payload.get("metrics", {})}
+        if article.get("published_at"):
+            fields["published_at"] = article["published_at"]
+        if translation:
+            fields.update(headline_translated=translation, headline_translation_hash=title_hash(title))
+        elif existing.get("headline_translated"):
+            remove.extend(["headline_translated", "headline_translation_hash"])
+        options["ExpressionAttributeNames"] = {f"#{k}": k for k in fields}
+        for name, value in fields.items():
+            updates.append(f"#{name} = :{name}")
+            values[f":{name}"] = value
+        updates.append("created_at = if_not_exists(created_at, :now)")
 
-    summaries_for_store, summary_long_value = _prepare_summary_payload(
-        payload,
-        existing_item,
-        is_detail_invocation,
-    )
-    payload["summaries"] = dict(summaries_for_store)
+    if detail:
+        summaries, text = _prepare_summary_payload(payload)
+        if attempt and (not text or "要約を生成できませんでした" in text):
+            raise ValueError("No usable Japanese summary")
+        payload["summaries"] = summaries
+        values.update({":summaries": summaries, ":ready": "ready"})
+        updates.extend(["summaries = :summaries", "detail_status = :ready", "detail_ready_at = :now"])
+        remove.extend(["detail_failure_reason", "detail_failed_at"])
+        if attempt:
+            options["ConditionExpression"] = "detail_status = :pending AND detail_request_id = :attempt"
+            values.update({":pending": "pending", ":attempt": attempt})
+            # A missing archive can force a fresh fetch from a different source.
+            metrics = payload.get("metrics") or {}
+            if "fetch_seconds" in metrics:
+                options["ExpressionAttributeNames"] = {"#metrics": "metrics"}
+                updates.append("#metrics = :metrics")
+                values[":metrics"] = metrics
+        else:
+            options["ConditionExpression"] = "attribute_not_exists(detail_request_id)"
+        if requested_at is not None:
+            updates.append("detail_requested_at = :requested")
+            values[":requested"] = requested_at
+        if DETAIL_TTL_SECONDS > 0:
+            updates.append("detail_expires_at = :detail_expiry")
+            values[":detail_expiry"] = now + DETAIL_TTL_SECONDS
+    else:
+        updates.extend([
+            "detail_status = if_not_exists(detail_status, :partial)",
+            "summaries = if_not_exists(summaries, :empty)",
+        ])
+        values.update({":partial": "partial", ":empty": {}})
 
-    detail_ready = is_detail_invocation and summary_long_value != ""
-    headline_translated = cached_translation(existing_item, payload["item"]["title"])
-    if headline_translated is None:
-        headline_translated = _translate_headline(payload["item"]["title"])
-    item = _build_summary_item(
-        payload=payload,
-        existing_item=existing_item,
-        summaries_for_store=summaries_for_store,
-        detail_ready=detail_ready,
-        requested_at=requested_at,
-        processed_link=processed_link,
-        headline_translated=headline_translated,
-        now=now,
-    )
-    table.put_item(Item=_sanitize_for_dynamodb(item))
-
-    if detail_ready:
-        LOGGER.debug(
-            "Detailed summary persisted for source=%s item=%s", payload['source']['id'], payload['item']['id']
-        )
+    if SUMMARY_TTL_SECONDS > 0 and not (detail and attempt):
+        # Article retention starts once. A summary has its own cache deadline.
+        updates.append("expires_at = if_not_exists(expires_at, :expiry)")
+        values[":expiry"] = now + SUMMARY_TTL_SECONDS
+    expression = "SET " + ", ".join(updates)
+    if remove:
+        expression += " REMOVE " + ", ".join(remove)
+    table.update_item(Key=key, UpdateExpression=expression,
+                      ExpressionAttributeValues=_sanitize_for_dynamodb(values), **options)
 
 
 def archive_raw_body(payload: Dict[str, Any]) -> str | None:
@@ -441,7 +392,7 @@ def archive_raw_body(payload: Dict[str, Any]) -> str | None:
 
 def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     LOGGER.info("Persisting summary for item id=%s", event["item"].get("id"))
-    archive_key = archive_raw_body(event)
+    archive_key = None if event.get("metrics", {}).get("archive_hit") else archive_raw_body(event)
     put_summary(event)
     return {
         "status": "stored",

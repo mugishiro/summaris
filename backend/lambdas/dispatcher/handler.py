@@ -1,16 +1,14 @@
-"""
-Dispatcher Lambda.
-
-Receives the result from the checker step, and when the article needs to be
-fetched, enqueues a message to the raw ingestion SQS queue. The message payload
-mirrors the event to allow asynchronous processing.
-"""
+"""Fetch a feed conditionally and enqueue up to 20 new articles per source."""
 from __future__ import annotations
 
 import json
 import logging
 import os
+import time
+import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from hashlib import md5
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List
@@ -31,6 +29,8 @@ LOGGER.setLevel(logging.INFO)
 RAW_QUEUE_URL = os.getenv("RAW_QUEUE_URL", "")
 FEED_USER_AGENT = os.getenv("DISPATCHER_FEED_USER_AGENT", "news-summary-dispatcher/0.1")
 SUMMARY_TABLE_NAME = os.getenv("SUMMARY_TABLE_NAME", "")
+STATUS_TABLE_NAME = os.getenv("SOURCE_STATUS_TABLE", "")
+MAX_NEW_ITEMS = 20
 
 KNOWN_FEEDS = {
     "www.bbc.com": "https://feeds.bbci.co.uk/news/world/rss.xml",
@@ -55,6 +55,7 @@ KNOWN_FEEDS = {
 
 sqs = boto3.client("sqs")
 dynamodb = boto3.resource("dynamodb")
+status_table = dynamodb.Table(STATUS_TABLE_NAME) if STATUS_TABLE_NAME else None
 summary_table = dynamodb.Table(SUMMARY_TABLE_NAME) if SUMMARY_TABLE_NAME else None
 
 
@@ -91,162 +92,69 @@ def _resolve_feed_url(article_url: str | None, endpoint_url: str | None) -> str 
     return candidate
 
 
-def _fetch_feed_entries(feed_url: str, *, limit: int = 20) -> List[Dict[str, str]]:
-    import xml.etree.ElementTree as ET
+def _local_tag(tag: str) -> str:
+    return tag.split("}")[-1].lower()
 
-    request = urllib.request.Request(feed_url, headers={"User-Agent": FEED_USER_AGENT})
+
+def _published_at(value: str) -> datetime | None:
+    try:
+        moment = parsedate_to_datetime(value)
+    except (ValueError, TypeError):
+        try:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _parse_feed(data: bytes) -> List[Dict[str, str]]:
+    root = ET.fromstring(data)
+    if _local_tag(root.tag) not in {"rss", "feed", "rdf"}:
+        raise ValueError("Expected RSS, Atom or RDF")
+    entries = []
+    for element in root.iter():
+        if _local_tag(element.tag) not in {"item", "entry"}:
+            continue
+        fields = {}
+        for child in element:
+            tag = _local_tag(child.tag)
+            if tag == "link" and child.get("rel", "alternate") != "alternate":
+                continue
+            text = (child.text or "").strip()
+            if tag == "link":
+                text = child.get("href") or text
+            if text:
+                fields.setdefault(tag, text)
+
+        link = fields.get("link") or fields.get("guid") or next(
+            (v for k, v in element.attrib.items() if _local_tag(k) in {"about", "resource"}), ""
+        )
+        if urlparse(link).scheme not in {"http", "https"} or not urlparse(link).hostname:
+            continue
+        entry = {"link": link, "title": fields.get("title", "")}
+        published = next((fields[k] for k in ("pubdate", "date", "published", "updated") if k in fields), "")
+        moment = _published_at(published)
+        if moment:
+            entry["published_at"] = moment.isoformat()
+        excerpt = next((fields[k] for k in ("encoded", "content", "description", "summary") if k in fields), "")
+        if excerpt:
+            entry["rss_excerpt"] = excerpt[:8000]
+        entries.append(entry)
+    return entries
+
+
+def _fetch_feed_entries(feed_url: str, headers: Dict[str, str]):
+    request = urllib.request.Request(feed_url, headers={"User-Agent": FEED_USER_AGENT, **headers})
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
-            data = response.read()
-    except Exception as exc:  # pylint: disable=broad-except
-        LOGGER.warning("Failed to fetch feed %s: %s", feed_url, exc)
-        return []
-
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError as exc:
-        LOGGER.warning("Failed to parse feed %s: %s", feed_url, exc)
-        return []
-
-    entries: List[Dict[str, str]] = []
-    seen: set[str] = set()
-    atom_ns = "{http://www.w3.org/2005/Atom}"
-    rdf_ns = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"
-
-    def _parse_datetime(value: str | None):
-        if not value:
-            return None
-        text = value.strip()
-        if not text:
-            return None
-        try:
-            dt = parsedate_to_datetime(text)
-            return dt.isoformat()
-        except (ValueError, TypeError):
-            try:
-                dt = parsedate_to_datetime(text.replace("GMT", "UTC"))
-                return dt.isoformat()
-            except Exception:  # pylint: disable=broad-except
-                return None
-
-    def _add(link: str | None, title: str | None, published: str | None = None):
-        if not link:
-            return
-        link = link.strip()
-        if not link or link in seen:
-            return
-        seen.add(link)
-        entry: Dict[str, str] = {"link": link, "title": title.strip() if title else ""}
-        if published:
-            parsed = _parse_datetime(published)
-            if parsed:
-                entry["published_at"] = parsed
-        entries.append(entry)
-
-    def _iter_items():
-        yielded: set[int] = set()
-        for item in root.findall(".//item"):
-            yielded.add(id(item))
-            yield item
-        for elem in root.iter():
-            tag = getattr(elem, "tag", "")
-            if isinstance(tag, str) and tag.split("}")[-1].lower() == "item" and id(elem) not in yielded:
-                yielded.add(id(elem))
-                yield elem
-
-    def _child_text(elem, local_name: str) -> str | None:
-        for child in list(elem):
-            tag = getattr(child, "tag", "")
-            if isinstance(tag, str) and tag.split("}")[-1].lower() == local_name:
-                text = (child.text or "").strip()
-                if text:
-                    return text
-        return None
-
-    def _child_text(elem, local_name: str) -> str | None:
-        for child in list(elem):
-            tag = getattr(child, "tag", "")
-            if isinstance(tag, str) and tag.split("}")[-1].lower() == local_name:
-                text = (child.text or "").strip()
-                if text:
-                    return text
-        return None
-
-    def _item_link(elem):
-        link = _child_text(elem, "link")
-        if link:
-            return link
-        for atom_link in elem.findall(f"{atom_ns}link"):
-            href = atom_link.attrib.get("href")
-            if href:
-                return href.strip()
-        guid = _child_text(elem, "guid")
-        if guid:
-            return guid
-        for attr_key, attr_value in elem.attrib.items():
-            if isinstance(attr_key, str) and attr_key.split("}")[-1].lower() in {"about", "resource"}:
-                return attr_value.strip()
-        return None
-
-    def _item_title(elem):
-        return _child_text(elem, "title")
-
-    def _item_published(elem):
-        published = _child_text(elem, "pubdate")
-        if not published:
-            published = _child_text(elem, "dc:date")
-        if not published:
-            published = _child_text(elem, "published")
-        if not published:
-            published = _child_text(elem, "updated")
-        return published
-
-    for item in _iter_items():
-        link = _item_link(item)
-        title = _item_title(item)
-        published = _item_published(item)
-        _add(link, title, published)
-        if len(entries) >= limit:
-            return entries
-
-    for entry in root.findall(f".//{atom_ns}entry"):
-        link = None
-        for atom_link in entry.findall(f"{atom_ns}link"):
-            href = atom_link.attrib.get("href")
-            if href:
-                link = href
-                break
-        published = (
-            entry.findtext(f"{atom_ns}published")
-            or entry.findtext(f"{atom_ns}updated")
-        )
-        _add(link, entry.findtext(f"{atom_ns}title"), published)
-        if len(entries) >= limit:
-            break
-
-    if not entries:
-        for elem in root.iter():
-            tag = getattr(elem, "tag", "")
-            if isinstance(tag, str) and tag.split("}")[-1].lower() == "entry":
-                link = None
-                for attr_key, attr_value in elem.attrib.items():
-                    if attr_key.startswith(rdf_ns) and attr_key.split("}")[-1].lower() in {"about", "resource"}:
-                        link = attr_value
-                        break
-                if not link:
-                    link = _child_text(elem, "link")
-                title = _child_text(elem, "title")
-                published = (
-                    _child_text(elem, "published")
-                    or _child_text(elem, "updated")
-                    or _child_text(elem, "pubdate")
-                    or _child_text(elem, "dc:date")
-                )
-                _add(link, title, published)
-                if len(entries) >= limit:
-                    break
-
-    return entries
+            return _parse_feed(response.read()), {
+                "etag": response.headers.get("ETag"),
+                "last_modified": response.headers.get("Last-Modified"),
+            }
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return None, {}
+        raise
 
 
 def _build_item(source_id: str, entry: Dict[str, str]) -> Dict[str, Any]:
@@ -267,96 +175,92 @@ def _build_item(source_id: str, entry: Dict[str, str]) -> Dict[str, Any]:
     }
 
 
-def _already_processed(source_id: str, item_id: str) -> bool:
-    """Return True when the summary table already stores this item."""
+def _known_ids(source_id: str, items: list) -> set[str]:
     if not summary_table:
-        return False
-    try:
-        response = summary_table.get_item(
-            Key={
-                "pk": f"SOURCE#{source_id}",
-                "sk": f"ITEM#{item_id}",
-            },
-            ProjectionExpression="pk",
-        )
-    except (ClientError, BotoCoreError) as exc:
-        LOGGER.warning("Failed to check summary table for item=%s: %s", item_id, exc)
-        return False
-    return "Item" in response
+        return set()
+    # BatchGetItem accepts up to 100 keys. Never treat a read error as "new".
+    keys = [{"pk": f"SOURCE#{source_id}", "sk": f"ITEM#{item['id']}"} for item in items]
+    known = set()
+    for start in range(0, len(keys), 100):
+        request = {SUMMARY_TABLE_NAME: {
+            "Keys": keys[start:start + 100], "ProjectionExpression": "sk", "ConsistentRead": True,
+        }}
+        response = dynamodb.batch_get_item(RequestItems=request)
+        if response.get("UnprocessedKeys"):
+            raise RuntimeError("Incomplete batch read; retry the feed")
+        known.update(row["sk"][5:] for row in response["Responses"][SUMMARY_TABLE_NAME])
+    return known
 
 
 def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
-    should_fetch = bool(event.get("should_fetch"))
-    result: Dict[str, Any] = dict(event)
-
-    if not should_fetch:
-        LOGGER.info("should_fetch=false for source=%s; skipping enqueue", event.get("source"))
-        result["enqueued"] = False
+    result = {**event, "enqueued": False, "messages_enqueued": 0, "duplicates_skipped": 0}
+    if not event.get("should_fetch", True):
         return result
 
-    endpoint_url = event.get("endpoint", {}).get("url")
-    article_link = event.get("item", {}).get("link") or endpoint_url
-    feed_url = _resolve_feed_url(article_link, endpoint_url)
+    source_id = event["source"]["id"]
+    endpoint = event.get("endpoint", {}).get("url")
+    direct = event.get("item", {}).get("link")
+    feed_url = _resolve_feed_url(direct or endpoint, endpoint)
+    now = int(time.time())
+    metadata = {}
+    checkpoint = None
+    if direct:
+        entries = [event["item"]]
+    elif feed_url:
+        checkpoint = {"pk": f"SOURCE#{source_id}", "sk": f"FEED#{feed_url}"}
+        headers = {}
+        if status_table and not event.get("force_fetch"):
+            previous = status_table.get_item(Key=checkpoint).get("Item", {})
+            interval = int(event.get("threshold_seconds") or 86400)
+            if now - int(previous.get("fetched_at", 0)) < interval:
+                if previous.get("etag"):
+                    headers["If-None-Match"] = previous["etag"]
+                if previous.get("last_modified"):
+                    headers["If-Modified-Since"] = previous["last_modified"]
+        entries, metadata = _fetch_feed_entries(feed_url, headers)
+        if entries is None:
+            LOGGER.info("Feed unchanged source=%s", source_id)
+            return {**result, "unchanged": True}
+    else:
+        raise ValueError("A feed endpoint or explicit item link is required")
 
-    entries: List[Dict[str, str]] = []
-    if feed_url:
-        entries = _fetch_feed_entries(feed_url)
-
-    if not entries:
-        if not article_link:
-            LOGGER.error("No article link available for source=%s", event.get("source", {}).get("id"))
-            result["enqueued"] = False
-            return result
-        entries = [{"link": article_link, "title": event.get("item", {}).get("title", "")}]
-
-    source_id = str(event.get("source", {}).get("id") or "source")
-    messages = []
-    duplicates: list[Dict[str, Any]] = []
+    candidates = {}
     for entry in entries:
-        link = entry.get("link")
-        if not link:
+        if not entry.get("link") or (not direct and entry["link"] == feed_url):
             continue
+        if not direct and entry.get("published_at"):
+            # Don't re-import old articles once their 48h table records expire.
+            if datetime.fromisoformat(entry["published_at"]).timestamp() < now - 172800:
+                continue
         item = _build_item(source_id, entry)
-        if _already_processed(source_id, item["id"]):
-            duplicates.append(item)
-            LOGGER.info("Skipping duplicate item id=%s url=%s", item["id"], link)
-            continue
+        if entry.get("rss_excerpt"):
+            item["rss_excerpt"] = entry["rss_excerpt"]
+        candidates.setdefault(item["id"], item)
+    known = _known_ids(source_id, list(candidates.values()))
+    new = [item for key, item in candidates.items() if key not in known]
+    result.update(feed_url=feed_url, duplicates_skipped=len(known))
+    for item in new[:MAX_NEW_ITEMS]:
+        message = _send_message({
+            "source": event["source"], "endpoint": {"url": feed_url}, "item": item,
+            "request_context": {"reason": "ingest", "source_id": source_id},
+        })
+        result.setdefault("queue_message", message)
+        result["enqueued"] = True
+        result["messages_enqueued"] += 1
+        LOGGER.info("Enqueued source=%s item=%s message_id=%s", source_id, item["id"], message["message_id"])
 
-        payload = {
-            "source": event.get("source"),
-            "endpoint": {"url": feed_url or endpoint_url},
-            "metadata": event.get("metadata"),
-            "should_fetch": True,
-            "threshold_seconds": event.get("threshold_seconds"),
-            "enqueue": True,
-            "item": item,
-            "request_context": {
-                "reason": "ingest",
-                "source_id": source_id,
-            },
-        }
-
-        message_meta = _send_message(payload)
-        messages.append({"item": item, "queue_message": message_meta})
-        LOGGER.info(
-            "Enqueued message for source=%s item=%s message_id=%s",
-            source_id,
-            item["id"],
-            message_meta.get("MessageId"),
-        )
-
-    result["enqueued"] = bool(messages)
-    result["messages_enqueued"] = len(messages)
-    result["feed_url"] = feed_url or endpoint_url
-    result["duplicates_skipped"] = len(duplicates)
-    if messages:
-        result["queue_message"] = messages[0]["queue_message"]
-    if duplicates:
-        result["duplicate_item_ids"] = [item["id"] for item in duplicates]
+    # Never advance validators before every send succeeds. A capped feed must
+    # be checked again even when the upstream ETag has not changed.
+    if status_table and checkpoint:
+        status_table.put_item(Item={
+            **checkpoint, **(metadata if len(new) <= MAX_NEW_ITEMS else {}),
+            "fetched_at": now, "expires_at": now + 172800,
+            "entries": len(entries), "enqueued": result["messages_enqueued"],
+        })
+    LOGGER.info("Feed source=%s entries=%d known=%d sent=%d deferred=%d",
+                source_id, len(entries), len(known), result["messages_enqueued"], max(0, len(new) - MAX_NEW_ITEMS))
     return result
 
 
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
-    if isinstance(event, str):
-        event = json.loads(event)
-    return handle(event, context)
+    return handle(json.loads(event) if isinstance(event, str) else event, context)

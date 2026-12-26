@@ -5,12 +5,12 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useClusterDetails } from '../hooks/use-cluster-details';
 import {
   deriveDisplayTitle,
-  formatDisplayDate,
   getRegistrationTimestamp,
   groupClustersBySource,
   type SourceGroup,
 } from '../lib/cluster-helpers';
 import type { ClusterSummary } from '../lib/types';
+import { ArticleTimes } from './article-times';
 import { DetailStatusBadge } from './detail-status-badge';
 import { SourceCredits } from './source-credits';
 
@@ -47,8 +47,8 @@ const SOURCE_CATEGORY_SETS: Record<SourceCategory, ReadonlySet<string>> = {
 };
 
 const VIEW_OPTIONS: ViewOption[] = [
-  { label: '今日', key: 'today' },
-  { label: '昨日', key: 'yesterday' },
+  { label: '今日取得', key: 'today' },
+  { label: '昨日取得', key: 'yesterday' },
   { label: '取得順', key: 'latest' },
 ];
 
@@ -57,11 +57,11 @@ type Props = {
 };
 
 export function ClusterDirectory({ clusters }: Props) {
+  const [activeClusterId, setActiveClusterId] = useState<string | null>(null);
   const { normalisedClusters, clusterDetails, ensureDetailSummary, getDetailState } =
-    useClusterDetails(clusters);
+    useClusterDetails(clusters, activeClusterId);
   const [sourceCategory, setSourceCategory] = useState<SourceCategory>('all');
   const [viewMode, setViewMode] = useState<ViewMode>('today');
-  const [activeClusterId, setActiveClusterId] = useState<string | null>(null);
   const filteredClusters = useMemo(() => {
     if (sourceCategory === 'all') {
       return normalisedClusters;
@@ -89,44 +89,18 @@ export function ClusterDirectory({ clusters }: Props) {
     );
   }, [filteredClusters]);
 
-  const todayClusters = useMemo(() => {
-    const now = new Date();
-    const startOfToday = new Date(now);
-    startOfToday.setHours(0, 0, 0, 0);
-    const startOfTodayMs = startOfToday.getTime();
-    const startOfTomorrow = new Date(startOfToday);
-    startOfTomorrow.setDate(startOfTomorrow.getDate() + 1);
-    const startOfTomorrowMs = startOfTomorrow.getTime();
-
-    return latestClusters.filter((cluster) => {
-      const acquiredAtMs = getRegistrationTimestamp(cluster);
-      if (acquiredAtMs === 0) {
-        return false;
-      }
-      return acquiredAtMs >= startOfTodayMs && acquiredAtMs < startOfTomorrowMs;
-    });
+  const [todayClustersBySource, yesterdayClustersBySource] = useMemo(() => {
+    const day = new Date();
+    const today = day.setHours(0, 0, 0, 0);
+    const tomorrow = day.setDate(day.getDate() + 1);
+    const yesterday = day.setDate(day.getDate() - 2);
+    const groupBetween = (start: number, end: number) =>
+      groupClustersBySource(latestClusters.filter((item) => {
+        const acquired = getRegistrationTimestamp(item);
+        return acquired >= start && acquired < end;
+      }));
+    return [groupBetween(today, tomorrow), groupBetween(yesterday, today)];
   }, [latestClusters]);
-
-  const yesterdayClusters = useMemo(() => {
-    const now = new Date();
-    const startOfToday = new Date(now);
-    startOfToday.setHours(0, 0, 0, 0);
-    const startOfYesterday = new Date(startOfToday);
-    startOfYesterday.setDate(startOfYesterday.getDate() - 1);
-    const startOfTodayMs = startOfToday.getTime();
-    const startOfYesterdayMs = startOfYesterday.getTime();
-
-    return latestClusters.filter((cluster) => {
-      const acquiredAtMs = getRegistrationTimestamp(cluster);
-      if (acquiredAtMs === 0) {
-        return false;
-      }
-      return acquiredAtMs >= startOfYesterdayMs && acquiredAtMs < startOfTodayMs;
-    });
-  }, [latestClusters]);
-
-  const todayClustersBySource = useMemo<SourceGroup[]>(() => groupClustersBySource(todayClusters), [todayClusters]);
-  const yesterdayClustersBySource = useMemo<SourceGroup[]>(() => groupClustersBySource(yesterdayClusters), [yesterdayClusters]);
 
   const activeCluster = activeClusterId
     ? clusterDetails[activeClusterId] ?? baseClusterMap.get(activeClusterId) ?? null
@@ -139,52 +113,32 @@ export function ClusterDirectory({ clusters }: Props) {
     [setActiveClusterId]
   );
 
-const renderClusterList = useCallback(
-    (clusterList: ClusterSummary[], emptyMessage: string) => (
-      <section className="rounded-2xl border border-transparent bg-gradient-to-br from-slate-100 via-white to-slate-50 p-[1px] shadow-sm dark:from-slate-900 dark:via-slate-950 dark:to-slate-900">
-        <div className="rounded-[1.1rem] bg-white/95 shadow-lg shadow-slate-200/40 ring-1 ring-slate-100/80 dark:bg-slate-900/70 dark:shadow-slate-950/50 dark:ring-slate-800/60">
-        <div className="border-b border-slate-200/70 px-4 py-3 text-xs text-slate-600 dark:border-slate-800/70 dark:text-slate-400">
-          {clusterList.length} 件
-        </div>
-        <ul className="max-h-[60vh] overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800">
-          {clusterList.length === 0 && (
-            <li className="px-4 py-6 text-sm text-slate-600 dark:text-slate-400">{emptyMessage}</li>
-          )}
-          {clusterList.map((cluster) => {
-            const resolvedCluster = clusterDetails[cluster.id] ?? cluster;
-            const displayTitle = deriveDisplayTitle(resolvedCluster);
-            const primarySource = resolvedCluster.sources[0];
-            const siteName = primarySource?.name || '不明';
-            const registeredIso =
-              resolvedCluster.createdAt ??
-              resolvedCluster.detailRequestedAt ??
-              resolvedCluster.updatedAt;
-            return (
-              <li key={cluster.id}>
-                <button
-                  type="button"
-                  onClick={() => handleOpenCluster(cluster.id)}
-                  className="flex w-full items-start gap-3 overflow-hidden px-4 py-3 text-left text-sm text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/60"
-                >
-                  <div className="flex min-w-0 flex-1 items-start gap-3 overflow-hidden">
-                    <div className="min-w-0 flex-1 overflow-hidden">
-                      <p className="text-xs text-slate-600 dark:text-slate-400">
-                        {formatDisplayDate(registeredIso)} ・ {siteName}
-                      </p>
-                      <p className="mt-1 truncate font-semibold text-slate-900 dark:text-slate-100">{displayTitle}</p>
-                    </div>
-                    <DetailStatusBadge
-                      status={resolvedCluster.detailStatus}
-                      className="shrink-0 whitespace-nowrap"
-                    />
-                  </div>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-        </div>
-      </section>
+  const renderArticles = useCallback(
+    (items: ClusterSummary[], showSource = false) => (
+      <ul className="max-h-[60vh] overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+        {items.map((item) => {
+          const cluster = clusterDetails[item.id] ?? item;
+          return (
+            <li key={item.id}>
+              <button
+                type="button"
+                onClick={() => handleOpenCluster(item.id)}
+                className="flex w-full items-start gap-3 px-4 py-3 text-left text-sm hover:bg-slate-100 dark:hover:bg-slate-800/60"
+              >
+                <span className="min-w-0 flex-1">
+                  <ArticleTimes cluster={cluster} compact />
+                  {showSource && <span className="text-xs text-slate-500"> ・ {cluster.sources[0]?.name}</span>}
+                  <span className="mt-1 block break-words font-semibold text-slate-900 dark:text-slate-100">
+                    {deriveDisplayTitle(cluster)}
+                  </span>
+                </span>
+                <DetailStatusBadge status={cluster.detailStatus} bodySource={cluster.bodySource}
+                  className="shrink-0 whitespace-nowrap" />
+              </button>
+            </li>
+          );
+        })}
+      </ul>
     ),
     [clusterDetails, handleOpenCluster]
   );
@@ -195,14 +149,14 @@ const renderClusterList = useCallback(
         {groups.map(({ id, label, url, clusters: grouped }) => (
           <div
             key={id}
-            className="rounded-2xl border border-transparent bg-gradient-to-br from-slate-100 via-white to-slate-50 p-[1px] shadow-sm dark:from-slate-900 dark:via-slate-950 dark:to-slate-900"
+            className="py-2"
           >
-            <div className="rounded-[1.1rem] bg-white/95 shadow-lg shadow-slate-200/40 ring-1 ring-slate-100/80 dark:bg-slate-900/70 dark:shadow-slate-950/50 dark:ring-slate-800/60">
+            <div className="space-y-1">
             <header className="flex items-center justify-between gap-4 border-b border-slate-200/60 px-4 py-3 text-base text-slate-900 dark:border-slate-800/70 dark:text-slate-100">
               {(() => {
                 const resolvedUrl = url || grouped[0]?.sources?.find((s) => s.id === id)?.url;
                 const labelClasses =
-                  'inline-flex items-center gap-2 rounded-full bg-slate-900/5 px-3 py-1 text-sm font-semibold text-slate-900 transition hover:bg-slate-900/10 dark:bg-slate-800/60 dark:text-slate-100 dark:hover:bg-slate-700';
+                  'inline-flex items-center gap-2 py-1 text-base font-semibold text-slate-900 hover:underline dark:text-slate-100';
                 if (resolvedUrl) {
                   return (
                     <a href={resolvedUrl} target="_blank" rel="noopener noreferrer" className={`${labelClasses} max-w-[70%] truncate`}>
@@ -221,52 +175,27 @@ const renderClusterList = useCallback(
               })()}
               <span className="text-xs font-medium text-slate-600 dark:text-slate-300">{grouped.length} 件</span>
             </header>
-            <ul className="max-h-[60vh] overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
-              {grouped.map((cluster) => {
-                const resolvedCluster = clusterDetails[cluster.id] ?? cluster;
-                const displayTitle = deriveDisplayTitle(resolvedCluster);
-                const registeredIso =
-                  resolvedCluster.createdAt ??
-                  resolvedCluster.detailRequestedAt ??
-                  resolvedCluster.updatedAt;
-                return (
-                  <li key={`${id}-${cluster.id}`}>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenCluster(cluster.id)}
-                      className="flex w-full items-start gap-3 overflow-hidden px-4 py-3 text-left text-sm text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/60"
-                    >
-                      <div className="flex min-w-0 flex-1 items-start gap-3 overflow-hidden">
-                        <div className="min-w-0 flex-1 overflow-hidden">
-                          <p className="text-xs text-slate-600 dark:text-slate-400">{formatDisplayDate(registeredIso)}</p>
-                          <p className="mt-1 truncate font-semibold text-slate-900 dark:text-slate-100">{displayTitle}</p>
-                        </div>
-                        <DetailStatusBadge
-                          status={resolvedCluster.detailStatus}
-                          className="shrink-0 whitespace-nowrap"
-                        />
-                      </div>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
+            {renderArticles(grouped)}
             </div>
           </div>
         ))}
         {groups.length === 0 && (
-          <p className="rounded-xl border border-slate-200 bg-white/80 px-4 py-6 text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-400">
+          <p className="px-4 py-6 text-sm text-slate-600 dark:text-slate-400">
             {emptyMessage}
           </p>
         )}
       </section>
     ),
-    [clusterDetails, handleOpenCluster]
+    [renderArticles]
   );
 
   const activeClusterDetailState = activeCluster
     ? getDetailState(activeCluster)
     : null;
+  const headlineOnly = activeCluster?.bodySource === 'headline_only';
+  const showSummaryButton = activeClusterDetailState && !headlineOnly &&
+    activeClusterDetailState.failureReason !== 'expired' &&
+    (!activeClusterDetailState.hasSummary || activeClusterDetailState.detailStatus === 'stale');
 
   useEffect(() => {
     if (activeClusterId) {
@@ -290,7 +219,7 @@ const renderClusterList = useCallback(
 
   return (
     <div className="flex flex-col gap-6">
-      <section className="rounded-xl border border-slate-200 bg-white/80 p-3 text-sm dark:border-slate-800 dark:bg-slate-900/40">
+      <section className="text-sm">
         <div className="flex flex-wrap gap-2">
           {SOURCE_CATEGORY_OPTIONS.map((option) => {
             const isActive = sourceCategory === option.key;
@@ -299,10 +228,10 @@ const renderClusterList = useCallback(
                 key={option.key}
                 type="button"
                 onClick={() => setSourceCategory(option.key)}
-                className={`rounded-full px-4 py-2 text-sm transition ${
+                className={`px-3 py-2 text-sm font-medium transition ${
                   isActive
-                    ? 'bg-emerald-500 text-white shadow'
-                    : 'bg-slate-200 text-slate-700 hover:bg-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+                    ? 'text-emerald-700 underline decoration-2 underline-offset-8 dark:text-emerald-300'
+                    : 'text-slate-700 hover:underline dark:text-slate-300'
                 }`}
               >
                 {option.label}
@@ -312,7 +241,7 @@ const renderClusterList = useCallback(
         </div>
       </section>
 
-      <section className="rounded-xl border border-slate-200 bg-white/80 p-3 text-sm dark:border-slate-800 dark:bg-slate-900/40">
+      <section className="text-sm">
         <div className="flex flex-wrap gap-2">
           {VIEW_OPTIONS.map((option) => {
             const isActive = viewMode === option.key;
@@ -321,10 +250,10 @@ const renderClusterList = useCallback(
                 key={option.key}
                 type="button"
                 onClick={() => setViewMode(option.key)}
-                className={`rounded-full px-4 py-2 text-sm transition ${
+                className={`px-3 py-2 text-sm font-medium transition ${
                   isActive
-                    ? 'bg-sky-500 text-white shadow'
-                    : 'bg-slate-200 text-slate-700 hover:bg-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+                    ? 'text-sky-700 underline decoration-2 underline-offset-8 dark:text-sky-300'
+                    : 'text-slate-700 hover:underline dark:text-slate-300'
                 }`}
               >
                 {option.label}
@@ -340,8 +269,14 @@ const renderClusterList = useCallback(
       {viewMode === 'yesterday' &&
         renderSourceGroups(yesterdayClustersBySource, '昨日取得された記事は見つかりませんでした。')}
 
-      {viewMode === 'latest' &&
-        renderClusterList(latestClusters, '取得済みの記事がまだありません。')}
+      {viewMode === 'latest' && (
+        <section>
+          <p className="px-4 py-2 text-xs text-slate-500">
+            {latestClusters.length ? latestClusters.length + ' 件' : '取得済みの記事がまだありません。'}
+          </p>
+          {renderArticles(latestClusters, true)}
+        </section>
+      )}
 
       {activeCluster && (
         <div
@@ -349,36 +284,42 @@ const renderClusterList = useCallback(
           onClick={() => setActiveClusterId(null)}
         >
           <article
-            className="relative max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-700 shadow-2xl dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200"
+            className="relative max-h-[90vh] w-full max-w-3xl overflow-y-auto bg-white p-6 text-sm text-slate-700 dark:bg-slate-900 dark:text-slate-200"
             onClick={(event) => event.stopPropagation()}
           >
             <button
               type="button"
               onClick={() => setActiveClusterId(null)}
               aria-label="閉じる"
-              className="absolute right-4 top-4 rounded-full bg-slate-200 px-2 py-1 text-sm text-slate-700 transition hover:bg-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+              className="absolute right-4 top-4 px-2 py-1 text-xl text-slate-700 hover:text-sky-700 dark:text-slate-300"
             >
               ×
             </button>
-            <header className="mb-4 flex flex-col gap-2">
+            <header className="mb-4 flex flex-col gap-2 pr-10">
               <h2 className="line-clamp-2 break-words text-xl font-semibold">{deriveDisplayTitle(activeCluster)}</h2>
-              <time className="text-xs text-slate-500 dark:text-slate-400">
-                {formatDisplayDate(activeCluster.createdAt ?? activeCluster.detailRequestedAt ?? activeCluster.updatedAt)}
-              </time>
+              <ArticleTimes cluster={activeCluster} />
             </header>
             <section className="flex flex-col gap-6">
               {activeClusterDetailState && (
                 <>
-                  {!activeClusterDetailState.hasSummary && (
+                  {activeCluster.bodySource === 'rss' && (
+                    <p className="text-xs text-slate-600 dark:text-slate-400">
+                      要約には配信元のRSSの抜粋を使用します。
+                    </p>
+                  )}
+                  {headlineOnly && !activeClusterDetailState.hasSummary && (
+                    <p>本文を取得できなかったため、見出しのみ掲載しています。</p>
+                  )}
+                  {showSummaryButton && (
                     <div className="flex flex-wrap items-center gap-3">
                       <button
                         type="button"
                         onClick={() => ensureDetailSummary(activeCluster)}
                         disabled={activeClusterDetailState.isGenerating}
-                        className={`rounded-full px-4 py-2 text-sm transition ${
+                        className={`px-3 py-2 text-sm font-medium transition ${
                           activeClusterDetailState.isGenerating
                             ? 'bg-slate-200 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
-                            : 'bg-sky-500 text-white hover:bg-sky-600'
+                            : 'bg-sky-700 text-white hover:bg-sky-800'
                         }`}
                       >
                         <span className="flex items-center gap-2">
@@ -389,27 +330,27 @@ const renderClusterList = useCallback(
                             />
                           )}
                           <span>
-                            {activeClusterDetailState.isGenerating ? '要約を生成中…' : '要約を生成'}
+                            {activeClusterDetailState.isGenerating ? '要約を生成中…' : activeClusterDetailState.isError ? '再試行' : activeClusterDetailState.detailStatus === 'stale' ? '要約を更新' : '要約を生成'}
                           </span>
                         </span>
                       </button>
                     </div>
                   )}
                   <div className="flex flex-col gap-2">
-                    {activeClusterDetailState.detailStatus === 'partial' && (
+                    {!headlineOnly && activeClusterDetailState.detailStatus === 'partial' && (
                       <p className="text-sm text-slate-600 dark:text-slate-400">
                         要約はまだ生成されていません。上のボタンから生成できます。
                       </p>
                     )}
-                    {activeClusterDetailState.isError && (
-                      <p className="text-sm text-rose-300">
-                        要約の生成に失敗しました。
-                        {activeClusterDetailState.failureReason && (
-                          <span className="ml-1 text-xs">
-                            原因: {activeClusterDetailState.failureReason}
-                          </span>
-                        )}
-                        <span className="ml-1">時間をおいて再試行してください。</span>
+                    {!headlineOnly && activeClusterDetailState.isError && (
+                      <p role="status" className="text-sm text-rose-700 dark:text-rose-300">
+                        {activeClusterDetailState.failureReason === 'daily_limit'
+                          ? '本日の要約上限に達しました。日本時間の午前9時に再開します。'
+                          : activeClusterDetailState.failureReason === 'expired'
+                            ? 'この記事の掲載期間は終了しました。'
+                            : activeClusterDetailState.failureReason === 'timeout'
+                              ? '処理に時間がかかっています。もう一度押すと進行状況を確認できます。'
+                              : '要約を取得できませんでした。30秒ほど待ってから再試行してください。'}
                       </p>
                     )}
                     {activeClusterDetailState.hasSummary && (
@@ -424,6 +365,7 @@ const renderClusterList = useCallback(
                 sources={activeCluster.sources}
                 heading="参照記事"
                 primaryHeadline={activeCluster.headline}
+                linkLabel={headlineOnly ? '元記事を読む' : undefined}
               />
             </section>
           </article>

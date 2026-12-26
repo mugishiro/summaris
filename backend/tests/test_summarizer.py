@@ -20,12 +20,40 @@ def test_nova_converse_response_can_be_parsed(monkeypatch):
         def converse(self, **kwargs):
             assert kwargs["modelId"] == "apac.amazon.nova-micro-v1:0"
             assert kwargs["messages"][0]["content"][0]["text"] == "article"
-            return {"output": {"message": {"content": [{"text": '{"summary_long":"日本語の要約"}'}]}}}
+            return {"stopReason": "end_turn",
+                    "output": {"message": {"content": [{"text": '{"summary_long":"日本語の要約"}'}]}}}
 
     monkeypatch.setattr(summarizer, "bedrock", Client())
     monkeypatch.setattr(summarizer, "BEDROCK_MODEL_ID", "apac.amazon.nova-micro-v1:0")
     response = summarizer.call_bedrock(summarizer.PromptPayload(system="instructions", user="article"))
     assert summarizer.parse_bedrock_response(response)["summary_long"] == "日本語の要約"
+
+
+@pytest.mark.parametrize("reason", ["max_tokens", "content_filtered", None])
+def test_nova_requires_normal_completion_even_with_valid_json(monkeypatch, reason):
+    from unittest.mock import Mock
+
+    client = Mock()
+    client.converse.return_value = {
+        "stopReason": reason,
+        "output": {"message": {"content": [{"text": '{"summary_long":"日本で新たな"}'}]}},
+    }
+    monkeypatch.setattr(summarizer, "bedrock", client)
+    monkeypatch.setattr(summarizer, "BEDROCK_MODEL_ID", "apac.amazon.nova-micro-v1:0")
+    with pytest.raises(summarizer.ExternalServiceError, match="Incomplete"):
+        summarizer.call_bedrock(summarizer.PromptPayload(system="", user="article"))
+    client.converse.assert_called_once()
+
+
+@pytest.mark.parametrize("text", [
+    '{"summary_long":"日本で新たな', '日本で新たな', '[]', '{}', '{"summary_long": 123}',
+    '{"summary_long":" "}', '{"summary_long":"日本語"} trailing', json.dumps({"summary_long": "長" * 501}),
+])
+def test_invalid_summaries_are_never_recovered_as_plain_text(text):
+    with pytest.raises(summarizer.ExternalServiceError):
+        summarizer.parse_bedrock_response({"content": [{"type": "text", "text": text}]})
+    with pytest.raises(summarizer.ExternalServiceError):
+        summarizer.parse_cloudflare_response({"result": {"response": text}})
 
 
 def test_daily_limit_fails_before_calling_model(monkeypatch):

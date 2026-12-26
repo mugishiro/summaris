@@ -88,6 +88,17 @@ def test_handle_falls_back_to_feed(monkeypatch: pytest.MonkeyPatch):
     assert result["metrics"].get("fallback") == "rss"
 
 
+@pytest.mark.parametrize("excerpt, used", [("short", False), ("A longer excerpt from RSS.", True)])
+def test_only_report_rss_if_its_text_was_selected(monkeypatch, excerpt, used):
+    monkeypatch.setattr(collector, "fetch_body", lambda url: "<p>Short page text</p>")
+    event = {"source": {"id": "bbc-world"}, "item": {
+        "link": "https://example.com/a", "rss_excerpt": excerpt,
+    }}
+    result = collector.handle(event, None)
+    assert result["article_body"] == (excerpt if used else "Short page text")
+    assert (result["metrics"].get("fallback") == "rss") == used
+
+
 def test_lambda_handler_accepts_string_payload(monkeypatch: pytest.MonkeyPatch):
     def fake_request(url, headers, **kwargs):
         response = SimpleNamespace(headers=SimpleNamespace(get_content_charset=lambda default: "utf-8"))
@@ -101,3 +112,23 @@ def test_lambda_handler_accepts_string_payload(monkeypatch: pytest.MonkeyPatch):
     result = collector.lambda_handler(payload, context=None)
 
     assert result["item"]["link"] == "https://example.com"
+
+
+def test_no_second_feed_read_for_full_body_or_embedded_excerpt(monkeypatch):
+    event = {"source": {"id": "bbc-world"}, "item": {"link": "https://example.com/a", "title": "News"},
+             "endpoint": {"url": "https://example.com/feed.xml"}, "request_context": {"reason": "ingest"}}
+    monkeypatch.setattr(collector, "_fetch_feed_entry_text", lambda *a: pytest.fail("second feed read"))
+    monkeypatch.setattr(collector, "fetch_body", lambda url: "<p>" + "A" * 400 + "</p>")
+    assert len(collector.handle(event, None)["article_body"]) == 400
+
+    def forbidden(url):
+        raise HTTPError(url, 403, "forbidden", None, None)
+    monkeypatch.setattr(collector, "fetch_body", forbidden)
+    event["item"]["rss_excerpt"] = "<p>RSS article</p>"
+    assert collector.handle(event, None)["article_body"] == "RSS article"
+    del event["item"]["rss_excerpt"]
+    monkeypatch.setattr(collector, "_fetch_feed_entry_text", lambda *a: None)
+    assert "article_body" not in collector.handle(event, None)
+    event["request_context"]["reason"] = "detail"
+    with pytest.raises(RuntimeError):
+        collector.handle(event, None)

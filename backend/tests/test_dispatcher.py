@@ -35,9 +35,9 @@ def test_handle_enqueues_when_flag_true(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         dispatcher,
         "_fetch_feed_entries",
-        lambda feed_url, limit=20: [
+        lambda feed_url, headers: ([
             {"link": "https://www3.nhk.or.jp/news/article1.html", "title": "Title 1"}
-        ],
+        ], {}),
     )
 
     event = {
@@ -64,10 +64,10 @@ def test_handle_enqueues_multiple_entries(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         dispatcher,
         "_fetch_feed_entries",
-        lambda feed_url, limit=20: [
+        lambda feed_url, headers: ([
             {"link": "https://example.com/article-1", "title": "First"},
             {"link": "https://example.com/article-2", "title": "Second"},
-        ],
+        ], {}),
     )
 
     event = {
@@ -84,3 +84,62 @@ def test_handle_enqueues_multiple_entries(monkeypatch: pytest.MonkeyPatch):
     payloads = [json.loads(call["MessageBody"]) for call in stub.calls]
     links = {payload["item"]["link"] for payload in payloads}
     assert links == {"https://example.com/article-1", "https://example.com/article-2"}
+
+
+def test_feed_errors_empty_and_unchanged(news_db, monkeypatch):
+    from email.message import Message
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from xml.etree.ElementTree import ParseError
+
+    stub = StubSQS()
+    monkeypatch.setattr(dispatcher, "sqs", stub)
+    monkeypatch.setattr(dispatcher, "RAW_QUEUE_URL", "queue")
+    endpoint = "https://example.com/rss.xml"
+    event = {"source": {"id": "bbc-world"}, "endpoint": {"url": endpoint}}
+    response = BytesIO(b"<rss>")
+    response.headers = {"ETag": "abc"}
+    monkeypatch.setattr(dispatcher.urllib.request, "urlopen", lambda *a, **k: response)
+    with pytest.raises(ParseError):
+        dispatcher.handle(event, None)
+    assert dispatcher.status_table.scan()["Count"] == 0
+    response = BytesIO(b"<rss><channel/></rss>")
+    response.headers = {"ETag": "abc"}
+    assert dispatcher.handle(event, None)["messages_enqueued"] == 0
+
+    def unchanged(req, **kwargs):
+        assert req.get_header("If-none-match") == "abc"
+        raise HTTPError(endpoint, 304, "unchanged", Message(), None)
+
+    monkeypatch.setattr(dispatcher.urllib.request, "urlopen", unchanged)
+    assert dispatcher.handle(event, None)["unchanged"]
+    assert not stub.calls
+
+
+def test_limit_after_dedup_and_rss_fallback(news_db, monkeypatch):
+    stub = StubSQS()
+    monkeypatch.setattr(dispatcher, "sqs", stub)
+    monkeypatch.setattr(dispatcher, "RAW_QUEUE_URL", "queue")
+    entries = [{"link": f"https://example.com/{i}", "title": "Title"} for i in range(20)]
+    for entry in entries:
+        item = dispatcher._build_item("bbc-world", entry)
+        news_db.put_item(Item={"pk": "SOURCE#bbc-world", "sk": f"ITEM#{item['id']}"})
+    entries += dispatcher._parse_feed(b"""<rss><channel>
+        <item><link>https://example.com/new</link><title>New</title><description>Body</description></item>
+        <item><link>https://example.com/new?utm_source=feed</link><title>New</title></item>
+        </channel></rss>""")
+    monkeypatch.setattr(dispatcher, "_fetch_feed_entries", lambda *a: (entries, {}))
+    event = {"source": {"id": "bbc-world"}, "endpoint": {"url": "https://example.com/rss.xml"}}
+    result = dispatcher.handle(event, None)
+    assert result["duplicates_skipped"] == 20 and result["messages_enqueued"] == 1
+    assert json.loads(stub.calls[0]["MessageBody"])["item"]["rss_excerpt"] == "Body"
+
+
+def test_capped_feed_does_not_cache_validators(news_db, monkeypatch):
+    monkeypatch.setattr(dispatcher, "sqs", StubSQS())
+    monkeypatch.setattr(dispatcher, "RAW_QUEUE_URL", "queue")
+    entries = [{"link": f"https://example.com/{i}", "title": "Title"} for i in range(21)]
+    monkeypatch.setattr(dispatcher, "_fetch_feed_entries", lambda *a: (entries, {"etag": "abc"}))
+    event = {"source": {"id": "bbc-world"}, "endpoint": {"url": "https://example.com/rss.xml"}}
+    assert dispatcher.handle(event, None)["messages_enqueued"] == 20
+    assert "etag" not in dispatcher.status_table.scan()["Items"][0]

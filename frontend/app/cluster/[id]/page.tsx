@@ -3,14 +3,11 @@ import { notFound } from 'next/navigation';
 
 import { fetchClusterById } from '../../../lib/api-client';
 import { deriveDisplayTitle } from '../../../lib/cluster-helpers';
+import { ArticleTimes } from '../../../components/article-times';
 import { SourceCredits } from '../../../components/source-credits';
 
 export const dynamic = 'force-dynamic';
 export const dynamicParams = true;
-
-function formatIso(dateIso: string) {
-  return new Date(dateIso).toLocaleString('ja-JP', { hour12: false });
-}
 
 export default async function ClusterDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
@@ -30,16 +27,20 @@ export default async function ClusterDetailPage({ params }: { params: Promise<{ 
       <header className="flex flex-col gap-2">
         <h1 className="text-2xl font-semibold text-slate-100">{deriveDisplayTitle(cluster)}</h1>
         <div className="flex flex-wrap items-center gap-3 text-sm text-slate-400">
-          <p>最終更新: {formatIso(cluster.updatedAt)}</p>
+          <ArticleTimes cluster={cluster} />
         </div>
       </header>
-      <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-6 text-sm leading-relaxed text-slate-300">
+      <section className="text-sm leading-relaxed text-slate-300">
         <h2 className="mb-2 text-lg font-semibold text-slate-100">要約</h2>
-        <p>{cluster.summaryLong && cluster.summaryLong.trim().length > 0 ? cluster.summaryLong : '要約はまだ生成されていません。'}</p>
+        {cluster.bodySource === 'rss' && <p>要約には配信元のRSSの抜粋を使用します。</p>}
+        <p>{cluster.summaryLong?.trim() || (cluster.bodySource === 'headline_only'
+          ? '本文を取得できなかったため、見出しのみ掲載しています。'
+          : '要約はまだ生成されていません。')}</p>
       </section>
-      <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-6 text-sm text-slate-300">
+      <section className="text-sm text-slate-300">
         <h3 className="mb-3 text-base font-semibold text-slate-100">参照ソース</h3>
-        <SourceCredits sources={cluster.sources} primaryHeadline={cluster.headline} />
+        <SourceCredits sources={cluster.sources} primaryHeadline={cluster.headline}
+          linkLabel={cluster.bodySource === 'headline_only' ? '元記事を読む' : undefined} />
       </section>
     </div>
   );

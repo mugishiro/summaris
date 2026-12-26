@@ -460,15 +460,12 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     }
     """
     start = time.time()
-    item = event.get("item", {})
+    item = dict(event.get("item", {}))
     url = item.get("link")
     if not url:
         raise ValueError("Missing item.link in event payload")
     raw_feed = event.get("endpoint", {}).get("url")
     feed_url = _resolve_feed_url(url, raw_feed)
-    feed_entry_body: str | None = None
-    if feed_url:
-        feed_entry_body = _fetch_feed_entry_text(feed_url, url)
 
     LOGGER.info("Fetching article url=%s", url)
     try:
@@ -497,15 +494,36 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             else:
                 normalized_body = _html_to_text(body)
 
+    feed_entry_body = None
+    if not normalized_body or len(normalized_body) < 200:
+        excerpt = item.pop("rss_excerpt", None)
+        if excerpt:
+            feed_entry_body = _html_to_text(excerpt).strip()
+        elif feed_url:
+            feed_entry_body = _fetch_feed_entry_text(feed_url, url)
+    else:
+        item.pop("rss_excerpt", None)
+    used_rss = False
     if feed_entry_body:
         if not normalized_body:
             normalized_body = feed_entry_body
+            used_rss = True
             LOGGER.info("Using RSS body because article content missing for %s", url)
         elif len(normalized_body) < 200 and len(feed_entry_body) > len(normalized_body):
             LOGGER.info("Replacing short article body with RSS content for %s", url)
             normalized_body = feed_entry_body
+            used_rss = True
 
     if not normalized_body:
+        # Keep a linked headline when the publisher denies access. Do not
+        # synthesize article text or retry a permanent denial ten times.
+        if (isinstance(primary_error, urllib.error.HTTPError)
+                and primary_error.code in {403, 404, 410}
+                and (event.get("request_context") or {}).get("reason") == "ingest"
+                and item.get("title")):
+            LOGGER.warning("Headline only item=%s HTTP=%s", item.get("id"), primary_error.code)
+            return {"source": event["source"], "item": item, "request_context": event["request_context"],
+                    "metrics": {"body_unavailable": primary_error.code}}
         if primary_error:
             raise RuntimeError(f"Collector failed: {primary_error}") from primary_error
         raise RuntimeError("Collector failed: Unable to obtain article body")
@@ -520,12 +538,9 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         normalized_body = raw_bytes[:MAX_ARTICLE_BYTES].decode("utf-8", errors="ignore")
 
     metrics: Dict[str, Any] = {"fetch_seconds": duration}
-    if primary_error and normalized_body and feed_entry_body:
+    if used_rss:
         metrics["fallback"] = "rss"
-    if feed_entry_body:
-        sources = metrics.setdefault("sources", [])
-        if "rss" not in sources:
-            sources.append("rss")
+        metrics["sources"] = ["rss"]
 
     return {
         "source": event.get("source"),

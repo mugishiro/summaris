@@ -1,10 +1,4 @@
-"""
-Summarizer Lambda (LLM call step).
-
-Invoked after the collector fetches article text. This PoC skeleton prepares a
-prompt and calls Bedrock Claude via boto3. Secrets (model ID, temperature, etc.)
-are expected to be stored in AWS Secrets Manager.
-"""
+"""Generate structured Japanese news summaries on demand."""
 from __future__ import annotations
 
 import json
@@ -216,29 +210,6 @@ def _build_bedrock_request(prompt: PromptPayload) -> Dict[str, Any]:
     }
 
 
-def _find_json_candidates(text: str) -> list[str]:
-    candidates = [match.group(1).strip() for match in JSON_FENCE_RE.finditer(text)]
-    if candidates:
-        return candidates
-
-    # Fallback: scan for the first balanced JSON object in the text.
-    results: list[str] = []
-    depth = 0
-    start_idx = None
-    for idx, char in enumerate(text):
-        if char == "{":
-            if depth == 0:
-                start_idx = idx
-            depth += 1
-        elif char == "}":
-            if depth:
-                depth -= 1
-                if depth == 0 and start_idx is not None:
-                    results.append(text[start_idx : idx + 1].strip())
-                    start_idx = None
-    return results
-
-
 def _parse_structured_sections(text: str) -> Dict[str, str]:
     sections: Dict[str, str] = {}
     current_key: str | None = None
@@ -322,30 +293,6 @@ def _clean_summary_text(value: str) -> str:
     return text.strip()
 
 
-def _normalise_schema(data: Dict[str, Any]) -> Dict[str, Any]:
-    """Ensure mandatory keys exist and have proper types."""
-    summary_long_candidates = [
-        data.get("summary_long"),
-        data.get("summary"),
-    ]
-
-    def _pick(candidates: list[Any]) -> str:
-        for value in candidates:
-            if isinstance(value, str):
-                text = value.strip()
-                if text:
-                    return text
-        return ""
-
-    summary_raw = _pick(summary_long_candidates)
-    summary_cleaned = _clean_summary_text(summary_raw)
-    summary_long = _extract_japanese_lines(summary_cleaned)
-
-    return {
-        "summary_long": summary_long,
-    }
-
-
 def _contains_japanese(text: str) -> bool:
     return bool(JAPANESE_CHAR_RE.search(text))
 
@@ -423,7 +370,7 @@ def _enforce_summary_quality(article: str, summaries: Dict[str, Any]) -> Dict[st
 
 
 def call_bedrock(prompt: PromptPayload) -> Dict[str, Any]:
-    """Invoke Claude with exponential backoff on throttling-related errors."""
+    """Invoke Bedrock with exponential backoff on throttling."""
     attempt = 0
     backoff = BEDROCK_BACKOFF_BASE_SECONDS
     request_payload = _build_bedrock_request(prompt)
@@ -439,6 +386,8 @@ def call_bedrock(prompt: PromptPayload) -> Dict[str, Any]:
                     messages=[{"role": "user", "content": [{"text": prompt.user}]}],
                     inferenceConfig={"maxTokens": BEDROCK_MAX_TOKENS, "temperature": 0.2},
                 )
+                if response.get("stopReason") != "end_turn":
+                    raise ExternalServiceError(f"Incomplete Bedrock response: {response.get('stopReason')}")
                 return {"content": [
                     {"type": "text", "text": part["text"]}
                     for part in response["output"]["message"]["content"] if "text" in part
@@ -496,36 +445,34 @@ def call_cloudflare(prompt: PromptPayload) -> Dict[str, Any]:
 
 
 def _parse_summary_text(text: str) -> Dict[str, Any]:
-    for candidate in _find_json_candidates(text):
-        try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        try:
-            return _normalise_schema(parsed)
-        except RuntimeError as exc:
-            LOGGER.warning("Invalid summary schema: %s", exc)
-
-    LOGGER.warning("Failed to parse structured JSON response, returning fallback summaries")
-    fallback = _fallback_summary()
-    summary_section = _clean_summary_text(text)
-    if not summary_section:
-        summary_section = _clean_summary_text(text.splitlines()[0] if text else "")
-    if not summary_section:
-        summary_section = text[:600]
-    fallback["summary_long"] = _extract_japanese_lines(summary_section)
-    return fallback
+    # A truncated response can contain Japanese text that looks usable.
+    # Only accept a complete object, optionally wrapped in one Markdown fence.
+    text = text.strip()
+    fence = JSON_FENCE_RE.fullmatch(text)
+    try:
+        data = json.loads(fence.group(1) if fence else text)
+    except json.JSONDecodeError as exc:
+        raise ExternalServiceError("Invalid summary JSON") from exc
+    value = data.get("summary_long") if isinstance(data, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        raise ExternalServiceError("Missing summary_long")
+    summary = _extract_japanese_lines(_clean_summary_text(value))
+    if not summary or len(summary) > 500:
+        raise ExternalServiceError("Invalid summary length")
+    return {"summary_long": summary}
 
 
 def parse_bedrock_response(raw: Dict[str, Any]) -> Dict[str, Any]:
+    if raw.get("stop_reason", "end_turn") != "end_turn":
+        raise ExternalServiceError("Incomplete Bedrock response")
     content = raw.get("content", [])
     if not content:
-        raise RuntimeError("Claude response missing content")
+        raise RuntimeError("Bedrock response missing content")
 
     text_segments = [item.get("text", "") for item in content if item.get("type") == "text"]
     text = "\n".join(segment for segment in text_segments if segment).strip()
     if not text:
-        raise RuntimeError("Claude response missing text content")
+        raise RuntimeError("Bedrock response missing text content")
     return _parse_summary_text(text)
 
 

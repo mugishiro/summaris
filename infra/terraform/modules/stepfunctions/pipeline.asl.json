@@ -1,36 +1,20 @@
 {
-  "Comment": "News summary pipeline that checks sources and enqueues raw ingestion",
-  "StartAt": "CheckForUpdate",
+  "Comment": "Fetch each feed with conditional GET and dispatch unseen articles",
+  "StartAt": "Dispatch",
   "States": {
-    "CheckForUpdate": {
-      "Type": "Task",
-      "Resource": "${CheckerLambdaArn}",
-      "TimeoutSeconds": 15,
-      "Next": "ShouldFetch"
-    },
-    "ShouldFetch": {
-      "Type": "Choice",
-      "Choices": [
-        {
-          "Variable": "$.should_fetch",
-          "BooleanEquals": true,
-          "Next": "EnqueueRaw"
-        }
-      ],
-      "Default": "SkipPipeline"
-    },
-    "EnqueueRaw": {
+    "Dispatch": {
       "Type": "Task",
       "Resource": "${DispatcherLambdaArn}",
-      "TimeoutSeconds": 15,
-      "ResultPath": "$.enqueue",
-      "Next": "PipelineComplete"
-    },
-    "SkipPipeline": {
-      "Type": "Succeed"
-    },
-    "PipelineComplete": {
-      "Type": "Succeed"
+      "TimeoutSeconds": 60,
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 10,
+          "BackoffRate": 2,
+          "MaxAttempts": 2
+        }
+      ],
+      "End": true
     }
   }
 }

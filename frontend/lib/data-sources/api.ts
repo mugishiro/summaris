@@ -1,3 +1,4 @@
+import { ensureStraitsTimesLink } from '../article-url';
 import type { ClusterSummary } from '../types';
 import {
   clusterDetailResponseSchema,
@@ -17,31 +18,7 @@ const CLUSTERS_ENDPOINT =
 
 const DEFAULT_REVALIDATE_SECONDS = 300;
 
-function ensureStraitsTimesLink(url?: string | null): string | undefined {
-  if (!url) {
-    return undefined;
-  }
-  try {
-    const parsed = new URL(url);
-    if (!parsed.hostname.toLowerCase().endsWith('straitstimes.com')) {
-      return url;
-    }
-    let updated = false;
-    if (!parsed.searchParams.has('utm_source')) {
-      parsed.searchParams.set('utm_source', 'rss');
-      updated = true;
-    }
-    if (!parsed.searchParams.has('utm_medium')) {
-      parsed.searchParams.set('utm_medium', 'referral');
-      updated = true;
-    }
-    return updated ? parsed.toString() : url;
-  } catch {
-    return url;
-  }
-}
-
-function mapSchemaCluster(cluster: ClusterSummarySchema): ClusterSummary {
+export function mapSchemaCluster(cluster: ClusterSummarySchema): ClusterSummary {
   const {
     summaryLong,
     headlineJa,

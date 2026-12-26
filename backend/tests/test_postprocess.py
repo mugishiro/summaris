@@ -6,29 +6,14 @@ import pytest
 from backend.lambdas.postprocess import handler as postprocess  # noqa: E402
 
 
-class StubTable:
-    def __init__(self) -> None:
-        self.items: Dict[tuple[str, str], Dict[str, Any]] = {}
-
-    def get_item(self, Key: Dict[str, str]) -> Dict[str, Any]:  # noqa: N803
-        return {"Item": self.items.get((Key["pk"], Key["sk"]))}
-
-    def put_item(self, Item: Dict[str, Any]) -> None:  # noqa: N803
-        self.items[(Item["pk"], Item["sk"])] = Item
-
-
-class StubDynamo:
-    def __init__(self) -> None:
-        self.table = StubTable()
-
-    def Table(self, _name: str) -> StubTable:  # noqa: N803
-        return self.table
+def _stored():
+    return postprocess.dynamodb.Table(postprocess.TABLE_NAME).get_item(
+        Key={"pk": "SOURCE#source-1", "sk": "ITEM#item-1"}
+    )["Item"]
 
 
 @pytest.fixture(autouse=True)
-def _patch_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(postprocess, "TABLE_NAME", "test-table", raising=False)
-    monkeypatch.setattr(postprocess, "dynamodb", StubDynamo(), raising=False)
+def _patch_environment(monkeypatch: pytest.MonkeyPatch, news_db) -> None:
     monkeypatch.setattr(postprocess, "SUMMARY_TTL_SECONDS", 0, raising=False)
     monkeypatch.setattr(postprocess, "DETAIL_TTL_SECONDS", 0, raising=False)
     monkeypatch.setattr(postprocess, "ENABLE_TITLE_TRANSLATION", False)
@@ -58,7 +43,7 @@ def test_put_summary_with_ingest_reason_marks_partial() -> None:
 
     postprocess.put_summary(payload)
 
-    stored = postprocess.dynamodb.table.items[("SOURCE#source-1", "ITEM#item-1")]
+    stored = _stored()
     assert stored["detail_status"] == "partial"
     assert stored["summaries"] == {}
 
@@ -68,7 +53,7 @@ def test_put_summary_requires_explicit_detail_request_metadata() -> None:
 
     postprocess.put_summary(payload)
 
-    stored = postprocess.dynamodb.table.items[("SOURCE#source-1", "ITEM#item-1")]
+    stored = _stored()
     assert stored["detail_status"] == "partial"
     assert stored["summaries"] == {}
 
@@ -81,7 +66,7 @@ def test_put_summary_stores_detail_when_flag_and_timestamp_present() -> None:
 
     postprocess.put_summary(payload)
 
-    stored = postprocess.dynamodb.table.items[("SOURCE#source-1", "ITEM#item-1")]
+    stored = _stored()
     assert stored["detail_status"] == "ready"
     assert stored["summaries"]["summary_long"] == "長い要約のテキスト"
     assert stored["detail_requested_at"] == 1712345678
@@ -106,15 +91,15 @@ def test_put_summary_translates_non_japanese_summary(monkeypatch: pytest.MonkeyP
 
     postprocess.put_summary(payload)
 
-    stored = postprocess.dynamodb.table.items[("SOURCE#source-1", "ITEM#item-1")]
+    stored = _stored()
     assert stored["summaries"]["summary_long"] == translated_text
     assert payload["summaries"]["summary_long"] == translated_text
 
 
 def test_ingest_preserves_existing_ready_summary() -> None:
-    table = postprocess.dynamodb.table
+    table = postprocess.dynamodb.Table(postprocess.TABLE_NAME)
     table.put_item(
-        {
+        Item={
             "pk": "SOURCE#source-1",
             "sk": "ITEM#item-1",
             "summaries": {"summary_long": "既存の要約"},
@@ -127,7 +112,7 @@ def test_ingest_preserves_existing_ready_summary() -> None:
 
     postprocess.put_summary(payload)
 
-    stored = table.items[("SOURCE#source-1", "ITEM#item-1")]
+    stored = _stored()
     assert stored["detail_status"] == "ready"
     assert stored["summaries"]["summary_long"] == "既存の要約"
 
@@ -143,7 +128,7 @@ def test_put_summary_strips_english_segments() -> None:
 
     postprocess.put_summary(payload)
 
-    stored = postprocess.dynamodb.table.items[("SOURCE#source-1", "ITEM#item-1")]
+    stored = _stored()
     assert stored["summaries"]["summary_long"] == "日本語の説明です。"
 
 
@@ -158,7 +143,7 @@ def test_put_summary_sets_fallback_when_no_japanese_available() -> None:
 
     postprocess.put_summary(payload)
 
-    stored = postprocess.dynamodb.table.items[("SOURCE#source-1", "ITEM#item-1")]
+    stored = _stored()
     assert stored["summaries"]["summary_long"] == postprocess.SUMMARY_FALLBACK_MESSAGE
 
 
@@ -171,7 +156,7 @@ def test_reuses_translated_title_on_ingestion_and_detail_requests(monkeypatch: p
     postprocess.put_summary(_build_payload(request_context={"reason": "ingest"}))
     postprocess.put_summary(_build_payload(request_context={"reason": "ingest"}))
     postprocess.put_summary(_build_payload(generate_detailed_summary=True))
-    stored = postprocess.dynamodb.table.items[("SOURCE#source-1", "ITEM#item-1")]
+    stored = _stored()
     assert calls == ["Sample headline"]
     assert stored["headline_translated"] == "G7首脳が2027年の貿易協議を開始"
     assert stored["headline_translation_hash"] == postprocess.title_hash("Sample headline")
@@ -185,14 +170,14 @@ def test_changed_title_is_translated_again(monkeypatch: pytest.MonkeyPatch) -> N
     changed = _build_payload()
     changed["item"]["title"] = "An edited headline"
     postprocess.put_summary(changed)
-    stored = postprocess.dynamodb.table.items[("SOURCE#source-1", "ITEM#item-1")]
+    stored = _stored()
     assert stored["headline_translated"] == "変更後の日本語見出し"
     assert stored["headline_translation_hash"] == postprocess.title_hash("An edited headline")
 
 
 def test_missing_translation_never_uses_a_summary_as_the_title() -> None:
     postprocess.put_summary(_build_payload(generate_detailed_summary=True))
-    stored = postprocess.dynamodb.table.items[("SOURCE#source-1", "ITEM#item-1")]
+    stored = _stored()
     assert stored["title"] == "Sample headline"
     assert "headline_translated" not in stored
     assert stored["summaries"]["summary_long"] == "長い要約のテキスト"
@@ -206,13 +191,11 @@ def test_bedrock_translation_is_stored_and_not_requested_again(monkeypatch: pyte
     }
     monkeypatch.setattr(postprocess, "ENABLE_TITLE_TRANSLATION", True)
     monkeypatch.setattr(postprocess, "TITLE_TRANSLATION_PROVIDER", "bedrock")
-    monkeypatch.setattr(postprocess, "SOURCE_STATUS_TABLE", "usage")
+    monkeypatch.setattr(postprocess, "SOURCE_STATUS_TABLE", "news-status")
     monkeypatch.setattr(postprocess, "bedrock", client)
-    usage = Mock()
-    monkeypatch.setattr(postprocess.dynamodb.table, "update_item", usage, raising=False)
     for reason in ["ingest", "ingest", "on_demand_summary"]:
         postprocess.put_summary(_build_payload(request_context={"reason": reason}))
-    stored = postprocess.dynamodb.table.items[("SOURCE#source-1", "ITEM#item-1")]
+    stored = _stored()
     assert stored["headline_translated"] == "G7首脳が2027年の貿易協議を開始"
     client.converse.assert_called_once()
-    usage.assert_called_once()
+    assert postprocess.dynamodb.Table("news-status").scan()["Items"][0]["count"] == 1

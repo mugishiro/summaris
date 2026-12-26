@@ -11,30 +11,30 @@ type StatusMeta = {
 const STATUS_META: Record<Exclude<ClusterSummary['detailStatus'], undefined | null>, StatusMeta> = {
   ready: {
     label: '要約済み',
-    className: 'bg-emerald-500/90 text-white',
+    className: 'text-emerald-700 dark:text-emerald-300',
   },
   stale: {
     label: '更新推奨',
-    className: 'bg-amber-500/80 text-slate-900',
+    className: 'text-amber-700 dark:text-amber-300',
   },
   pending: {
     label: '生成中…',
-    className: 'bg-sky-500/90 text-white',
+    className: 'text-sky-700 dark:text-sky-300',
     spinner: true,
   },
   failed: {
     label: '生成失敗',
-    className: 'bg-rose-600/90 text-white',
+    className: 'text-rose-700 dark:text-rose-300',
   },
   partial: {
     label: '未生成',
-    className: 'bg-slate-700 text-slate-200',
+    className: 'text-slate-500 dark:text-slate-400',
   },
 };
 
 const DEFAULT_META: StatusMeta = {
   label: '未生成',
-  className: 'bg-slate-700 text-slate-200',
+  className: 'text-slate-500 dark:text-slate-400',
 };
 
 function resolveMeta(status?: ClusterSummary['detailStatus']): StatusMeta {
@@ -46,18 +46,21 @@ function resolveMeta(status?: ClusterSummary['detailStatus']): StatusMeta {
 
 type DetailStatusBadgeProps = {
   status?: ClusterSummary['detailStatus'];
+  bodySource?: ClusterSummary['bodySource'];
   className?: string;
 };
 
-export function DetailStatusBadge({ status, className = '' }: DetailStatusBadgeProps) {
-  const meta = resolveMeta(status);
+export function DetailStatusBadge({ status, bodySource, className = '' }: DetailStatusBadgeProps) {
+  const meta = bodySource === 'headline_only' && status !== 'ready' && status !== 'stale'
+    ? { ...DEFAULT_META, label: '見出しのみ' }
+    : resolveMeta(status);
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${meta.className} ${className}`}
+      className={`inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium ${meta.className} ${className}`}
     >
       {meta.spinner ? (
         <span
-          className="h-1.5 w-1.5 animate-spin rounded-full border border-white/60 border-t-transparent"
+          className="h-1.5 w-1.5 animate-spin rounded-full border border-current border-t-transparent"
           aria-hidden="true"
         />
       ) : (

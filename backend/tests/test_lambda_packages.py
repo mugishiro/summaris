@@ -4,6 +4,8 @@ from pathlib import Path
 import pytest
 
 REQUIRED_SHARED_FILES = {
+    "queue_worker": {"collector.py", "postprocess.py", "shared/detail.py", "shared/headlines.py"},
+    "content_api": {"shared/detail.py"},
     "summarizer": {"shared/cloudflare.py"},
     "postprocess": {"shared/cloudflare.py", "shared/headlines.py"},
 }

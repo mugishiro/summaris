@@ -1,120 +1,225 @@
+"""Exercise the real dispatcher payload, worker, conditional writes and HTTP API."""
 import io
 import json
 import os
-from typing import Any, Dict, List
+import time
+from unittest.mock import Mock
 
 import pytest
+from botocore.exceptions import ClientError
 
-# Configure environment variables before importing the handler module.
-os.environ.setdefault("COLLECTOR_LAMBDA_ARN", "arn:aws:lambda:collector")
-os.environ.setdefault("PREPROCESSOR_LAMBDA_ARN", "arn:aws:lambda:preprocessor")
 os.environ.setdefault("SUMMARIZER_LAMBDA_ARN", "arn:aws:lambda:summarizer")
-os.environ.setdefault("STORE_LAMBDA_ARN", "arn:aws:lambda:postprocess")
 
-from backend.lambdas.queue_worker import handler as queue_worker  # noqa: E402  pylint: disable=wrong-import-position
+from backend.lambdas.content_api import handler as api
+from backend.lambdas.queue_worker import handler as worker
+from backend.lambdas.postprocess import handler as store
+from backend.lambdas.shared.detail import mark_failed
 
-
-class StubLambdaClient:
-    def __init__(self) -> None:
-        self.invocations: List[Dict[str, Any]] = []
-        self.fail_after: int | None = None
-
-    def invoke(self, *, FunctionName: str, InvocationType: str, Payload: bytes) -> Dict[str, Any]:  # noqa: N803
-        assert InvocationType == "RequestResponse"
-        payload = json.loads(Payload.decode("utf-8"))
-        self.invocations.append({"FunctionName": FunctionName, "payload": payload})
-
-        if self.fail_after is not None and len(self.invocations) >= self.fail_after:
-            raise RuntimeError("simulated failure")
-
-        updated = dict(payload)
-        steps = list(updated.get("steps", []))
-        steps.append(FunctionName)
-        updated["steps"] = steps
-
-        body = json.dumps(updated).encode("utf-8")
-        return {
-            "Payload": io.BytesIO(body),
-            "ResponseMetadata": {"RequestId": f"req-{len(self.invocations)}"},
-        }
+SOURCE = "times-of-india"
+ID = SOURCE + "-" + "a" * 32
+KEY = {"pk": f"SOURCE#{SOURCE}", "sk": f"ITEM#{ID}"}
+DATE = "2026-12-25T15:21:15+00:00"
 
 
-@pytest.fixture(name="stub_lambda")
-def fixture_stub_lambda(monkeypatch: pytest.MonkeyPatch) -> StubLambdaClient:
-    stub = StubLambdaClient()
-    monkeypatch.setattr(queue_worker, "lambda_client", stub)
-    return stub
-
-
-def test_handle_direct_event_runs_full_pipeline(stub_lambda: StubLambdaClient) -> None:
-    event = {
-        "source": {"id": "bbc-world"},
-        "item": {"id": "cluster-1", "link": "https://example.com"},
-        "article_body": "Example article",
-    }
-
-    result = queue_worker.handle(event, context=None)
-
-    expected_arns = [arn for _, arn in queue_worker.STEP_DEFINITIONS]
-    assert result["steps"] == expected_arns
-    assert [call["FunctionName"] for call in stub_lambda.invocations] == expected_arns
-
-
-def test_handle_sqs_records_processes_each_message(stub_lambda: StubLambdaClient) -> None:
-    event = {
-        "Records": [
-            {"body": json.dumps({"item": {"id": "a"}}), "messageId": "a"},
-            {"body": json.dumps({"item": {"id": "b"}}), "messageId": "b"},
-        ]
-    }
-
-    result = queue_worker.handle(event, context=None)
-
-    assert result["processed"] == 2
-    assert len(result["results"]) == 2
-    expected_arns = [arn for _, arn in queue_worker.STEP_DEFINITIONS]
-    # Each record should trigger the full pipeline.
-    assert len(stub_lambda.invocations) == len(expected_arns) * 2
-
-
-def test_detail_failure_marks_dynamo_and_publishes_alert(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(queue_worker, "SUMMARY_TABLE_NAME", "summary-table", raising=False)
-    update_calls: List[Dict[str, Any]] = []
-
-    class StubTable:
-        def update_item(self, **kwargs: Any) -> None:  # noqa: ANN401
-            update_calls.append(kwargs)
-
-    class StubDynamo:
-        def Table(self, name: str) -> StubTable:  # noqa: N802
-            if name != "summary-table":
-                raise AssertionError("unexpected table name")
-            return StubTable()
-
-    monkeypatch.setattr(queue_worker, "dynamodb", StubDynamo(), raising=False)
-
-    published: Dict[str, Any] = {}
-
-    class StubSNS:
-        def publish(self, **kwargs: Any) -> None:  # noqa: ANN401
-            published.update(kwargs)
-
-    monkeypatch.setattr(queue_worker, "ALERT_TOPIC_ARN", "arn:aws:sns:::alerts", raising=False)
-    monkeypatch.setattr(queue_worker, "sns_client", StubSNS(), raising=False)
-
+def feed_event():
     payload = {
-        "source": {"id": "bbc-world"},
-        "item": {"id": "cluster-1"},
-        "generate_detailed_summary": True,
+        "source": {"id": SOURCE},
+        "item": {"id": ID, "link": "https://example.com/news", "title": "Title", "published_at": DATE},
+        "request_context": {"reason": "ingest"},
     }
+    return {"Records": [{"messageId": "abc", "body": json.dumps(payload)}]}
 
-    stub_lambda = StubLambdaClient()
-    stub_lambda.fail_after = 1
-    monkeypatch.setattr(queue_worker, "lambda_client", stub_lambda)
 
-    with pytest.raises(RuntimeError):
-        queue_worker.handle(payload, context=None)
+def http(method="POST", article=ID):
+    response = api.handle({"requestContext": {"http": {
+        "method": method, "path": f"/clusters/{article}/summaries",
+    }}}, None)
+    return response["statusCode"], json.loads(response["body"]).get("cluster")
 
-    assert update_calls, "DynamoDB update_item should be called"
-    assert published["TopicArn"] == "arn:aws:sns:::alerts"
-    assert "cluster-1" in published["Message"]
+
+@pytest.fixture
+def pipeline(news_db, monkeypatch):
+    monkeypatch.setattr(worker, "SUMMARY_TABLE_NAME", news_db.name)
+    monkeypatch.setattr(worker, "dynamodb", store.dynamodb)
+    monkeypatch.setattr(worker.collector, "fetch_body", Mock(return_value="<p>" + "test " * 100 + "</p>"))
+    client = Mock()
+    client.invoke.return_value = {}
+    monkeypatch.setattr(api, "_get_worker_lambda_client", lambda: ("worker", client))
+    monkeypatch.setattr(worker, "_invoke_lambda", Mock(side_effect=lambda arn, p: {
+        **p, "summaries": {"summary_long": "日本語の要約です。"},
+    }))
+    assert worker.handle(feed_event(), None)["processed"] == 1
+    worker._invoke_lambda.assert_not_called()
+    return client
+
+
+def test_ingest_duplicate_and_detail_cache(news_db, pipeline, monkeypatch):
+    assert http("GET")[1]["detailStatus"] == "partial"
+    status, cluster = http()
+    assert status == 202 and cluster["detailRequestedAt"]
+    assert http()[0] == 202
+    assert pipeline.invoke.call_count == 1
+    detail = json.loads(pipeline.invoke.call_args.kwargs["Payload"])
+    worker.handle(feed_event(), None)
+    store.put_summary(json.loads(feed_event()["Records"][0]["body"]))
+    assert http("GET")[1]["detailStatus"] == "pending"
+    s3 = Mock()
+    s3.get_object.return_value = {"Body": io.BytesIO(b"Archived article")}
+    monkeypatch.setattr(store, "RAW_BUCKET", "archive")
+    monkeypatch.setattr(store, "s3_client", s3)
+    worker.handle(detail, None)
+    assert worker._invoke_lambda.call_args.args[1]["article_body"] == "Archived article"
+    s3.put_object.assert_not_called()
+    assert worker.collector.fetch_body.call_count == 1
+    assert worker.handle(detail, None)["status"] == "superseded"
+    status, cluster = http()
+    assert status == 200 and cluster["detailStatus"] == "ready"
+    assert cluster["publishedAt"] == DATE
+    assert pipeline.invoke.call_count == 1
+
+
+def test_timeout_retry_and_late_results(news_db, pipeline):
+    assert http()[0] == 202
+    old = json.loads(pipeline.invoke.call_args.kwargs["Payload"])
+    news_db.update_item(Key=KEY, UpdateExpression="SET detail_requested_at = :t",
+                         ExpressionAttributeValues={":t": int(time.time()) - 1800})
+    assert http("GET")[1]["detailFailureReason"] == "timeout"
+    assert http()[0] == 202
+    assert pipeline.invoke.call_count == 2
+    current = json.loads(pipeline.invoke.call_args.kwargs["Payload"])
+    assert not mark_failed(news_db, KEY, old["request_context"]["request_id"], "late")
+    with pytest.raises(ClientError, match="ConditionalCheckFailed"):
+        store.put_summary({**old, "summaries": {"summary_long": "古い要約です。"}})
+    worker.handle(current, None)
+    assert http("GET")[1]["summaryLong"] == "日本語の要約です。"
+
+
+def test_failure_retries_after_cooldown(news_db, pipeline, monkeypatch):
+    http()
+    detail = json.loads(pipeline.invoke.call_args.kwargs["Payload"])
+    worker._invoke_lambda.side_effect = RuntimeError("simulated failure")
+    sns = Mock()
+    monkeypatch.setattr(worker, "ALERT_TOPIC_ARN", "alerts")
+    monkeypatch.setattr(worker, "sns_client", sns)
+    assert worker.handle(detail, None)["status"] == "failed"
+    sns.publish.assert_called_once()
+    assert http()[1]["detailStatus"] == "failed"
+    news_db.update_item(Key=KEY, UpdateExpression="SET detail_failed_at = :t",
+                         ExpressionAttributeValues={":t": int(time.time()) - 31})
+    assert http()[0] == 202
+    assert pipeline.invoke.call_count == 2
+
+
+def test_daily_limit_and_empty_output(news_db, pipeline):
+    http()
+    detail = json.loads(pipeline.invoke.call_args.kwargs["Payload"])
+    worker._invoke_lambda.side_effect = RuntimeError("本日の要約生成の上限に達しました。")
+    worker.handle(detail, None)
+    assert http()[1]["detailFailureReason"] == "daily_limit"
+    news_db.update_item(Key=KEY, UpdateExpression="SET detail_failed_at = :t",
+                         ExpressionAttributeValues={":t": int(time.time()) - 86400})
+    assert http()[0] == 202
+    worker._invoke_lambda.side_effect = lambda arn, p: {**p, "summaries": {"summary_long": ""}}
+    assert worker.handle(json.loads(pipeline.invoke.call_args.kwargs["Payload"]), None)["status"] == "failed"
+
+
+def test_lost_worker_and_concurrent_claim(news_db, pipeline):
+    news_db.update_item(Key=KEY, UpdateExpression="SET detail_status = :p",
+                         ExpressionAttributeValues={":p": "pending"})
+    stale, snapshot = api._find_cluster_record(ID)
+    assert stale["detailStatus"] == "failed"
+    assert http()[0] == 202
+    assert not api._start_detail_generation(stale, snapshot, worker_lambda_arn="w", lambda_client=pipeline)[0]
+    assert pipeline.invoke.call_count == 1
+    assert http("GET", "bad-id")[0] == 404
+
+
+def test_sqs_error_propagates(news_db, pipeline):
+    with pytest.raises(ValueError):
+        worker.handle({"Records": [{"body": "bad-json"}]}, None)
+    payload = json.loads(feed_event()["Records"][0]["body"])
+    payload["item"]["id"] = "new"
+    worker.collector.fetch_body.side_effect = TimeoutError("network error")
+    with pytest.raises(RuntimeError, match="Collector failed"):
+        worker.handle({"Records": [{"body": json.dumps(payload)}]}, None)
+
+
+def test_concurrent_redelivery_never_starts_a_second_translation(news_db, pipeline, monkeypatch):
+    event = feed_event()
+    payload = json.loads(event["Records"][0]["body"])
+    payload["item"]["id"] = "simultaneous"
+    event["Records"][0]["body"] = json.dumps(payload)
+
+    def during_translation(title):
+        # Deliver the same article while the first worker has not committed yet.
+        with pytest.raises(RuntimeError, match="in progress"):
+            worker.handle(event, None)
+        return "翻訳済み"
+
+    translate = Mock(side_effect=during_translation)
+    monkeypatch.setattr(store, "_translate_headline", translate)
+    assert worker.handle(event, None)["results"][0]["result"]["status"] == "stored"
+    assert worker.handle(event, None)["results"][0]["result"]["status"] == "duplicate"
+    translate.assert_called_once()
+
+
+def test_lease_recovers_after_crash_without_waiting_for_ttl_cleanup(news_db, pipeline, monkeypatch):
+    payload = json.loads(feed_event()["Records"][0]["body"])
+    payload["item"]["id"] = "crashed"
+    key = worker._detail_item_key(payload)
+    assert worker._claim_ingestion(key)
+    assert not worker._claim_ingestion(key)
+    assert 240 < worker.INGEST_LEASE_SECONDS < 300
+    future = int(time.time()) + worker.INGEST_LEASE_SECONDS + 1
+    monkeypatch.setattr(worker.time, "time", lambda: future)
+    assert worker._run_pipeline(payload)["status"] == "stored"
+    assert worker._run_pipeline(payload)["status"] == "duplicate"
+
+
+def test_detail_keeps_original_article_expiry(news_db, pipeline, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(store, "DETAIL_TTL_SECONDS", 172800)
+    news_db.update_item(Key=KEY, UpdateExpression="SET created_at = :start, expires_at = :end",
+                        ExpressionAttributeValues={":start": now - 47 * 3600, ":end": now + 3600})
+    assert http()[0] == 202
+    worker.handle(json.loads(pipeline.invoke.call_args.kwargs["Payload"]), None)
+    row = news_db.get_item(Key=KEY)["Item"]
+    assert row["expires_at"] == now + 3600
+    assert row["detail_expires_at"] == row["detail_ready_at"] + 172800
+    store.put_summary(json.loads(feed_event()["Records"][0]["body"]))
+    assert news_db.get_item(Key=KEY)["Item"]["expires_at"] == row["expires_at"]
+    monkeypatch.setattr(api.time, "time", lambda: now + 3601)
+    assert http("GET")[0] == http()[0] == 404
+    assert api._scan_clusters(0) == []
+
+
+@pytest.mark.parametrize("metrics, source", [
+    ({"body_unavailable": 403}, "headline_only"),
+    ({"fallback": "rss", "sources": ["rss"]}, "rss"),
+    ({"fetch_seconds": 1}, "article"),
+    ({}, "unknown"),
+])
+def test_body_source_in_list_and_detail(news_db, pipeline, metrics, source):
+    news_db.update_item(Key=KEY, UpdateExpression="SET #m = :m",
+                        ExpressionAttributeNames={"#m": "metrics"}, ExpressionAttributeValues={":m": metrics})
+    assert api._scan_clusters(0)[0]["bodySource"] == source
+    assert http("GET")[1]["bodySource"] == source
+    if source == "headline_only":
+        assert http()[0] == 200
+        assert http("GET")[1]["detailStatus"] == "partial"
+        pipeline.invoke.assert_not_called()
+    else:
+        assert http()[0] == 202
+
+
+def test_truncated_model_output_fails_without_caching(news_db, pipeline):
+    from backend.lambdas.summarizer import handler as summarizer
+
+    worker._invoke_lambda.side_effect = lambda arn, event: summarizer.parse_bedrock_response({
+        "content": [{"type": "text", "text": '{"summary_long":"日本で新たな'}],
+    })
+    assert http()[0] == 202
+    detail = json.loads(pipeline.invoke.call_args.kwargs["Payload"])
+    assert worker.handle(detail, None) == {"status": "failed", "reason": "summarizer_failed"}
+    assert http("GET")[1]["summaryLong"] == ""
+    assert "detail_ready_at" not in news_db.get_item(Key=KEY)["Item"]

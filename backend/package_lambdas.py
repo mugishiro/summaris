@@ -15,10 +15,10 @@ LAMBDAS = ROOT / "backend" / "lambdas"
 def main() -> None:
     sources = sorted(LAMBDAS.glob("*/handler.py"))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--only", choices=[source.parent.name for source in sources])
+    parser.add_argument("--only", action="append", choices=[source.parent.name for source in sources])
     args = parser.parse_args()
     if args.only:
-        sources = [source for source in sources if source.parent.name == args.only]
+        sources = [source for source in sources if source.parent.name in args.only]
     output = ROOT / "dist"
     output.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="news-lambda-") as temporary:
@@ -37,11 +37,16 @@ def main() -> None:
             shutil.copy2(source, staging / "handler.py")
             shutil.copytree(LAMBDAS / "shared", staging / "shared",
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            if source.parent.name == "queue_worker":
+                for module in ("collector", "postprocess"):
+                    shutil.copy2(LAMBDAS / module / "handler.py", staging / f"{module}.py")
             target = output / f"{source.parent.name}.zip"
             with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
                 for path in sorted(staging.rglob("*")):
                     if path.is_file():
-                        archive.write(path, path.relative_to(staging))
+                        info = zipfile.ZipInfo(path.relative_to(staging).as_posix())
+                        info.external_attr = 0o100644 << 16
+                        archive.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
             print(f"Built {target.relative_to(ROOT)}")
 
 

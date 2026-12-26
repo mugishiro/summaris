@@ -12,8 +12,8 @@ const SOURCE_CATALOG: Record<string, SourceMetadata> = {
   'nhk-news': {
     id: 'nhk-news',
     name: 'NHK News',
-    url: 'https://www3.nhk.or.jp/news/',
-    feedUrl: 'https://www3.nhk.or.jp/rss/news/cat0.xml',
+    url: 'https://news.web.nhk/newsweb/',
+    feedUrl: 'https://news.web.nhk/n-data/conf/na/rss/cat0.xml',
     defaultTopics: ['国内', '社会'],
   },
   'bbc-world': {

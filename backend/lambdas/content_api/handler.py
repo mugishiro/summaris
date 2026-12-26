@@ -16,17 +16,19 @@ import logging
 import os
 import re
 import time
+import uuid
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 import boto3
-from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import BotoCoreError, ClientError
 
 try:
     from backend.lambdas.shared.url import ensure_source_link
+    from backend.lambdas.shared.detail import mark_failed
 except ModuleNotFoundError:
     from shared.url import ensure_source_link
+    from shared.detail import mark_failed
 
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
@@ -255,7 +257,22 @@ def _format_epoch(value: Any) -> Optional[str]:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
 
+def _body_source(raw_item: Dict[str, Any]) -> str:
+    metrics = raw_item.get("metrics") or {}
+    if metrics.get("body_unavailable"):
+        return "headline_only"
+    if metrics.get("fallback") == "rss":
+        return "rss"
+    # Older records sometimes list RSS even when the longer page text won.
+    if "fetch_seconds" in metrics and "rss" not in (metrics.get("sources") or []):
+        return "article"
+    return "unknown"
+
+
 def _marshall_item(raw_item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    expires = _maybe_epoch_seconds(raw_item.get("expires_at"))
+    if expires is not None and expires <= time.time():
+        return None
     source_id = _normalise_id(raw_item.get("pk"), "SOURCE#")
     item_id = _normalise_id(raw_item.get("sk"), "ITEM#")
     if not source_id or not item_id:
@@ -285,6 +302,17 @@ def _marshall_item(raw_item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     headline_translated = raw_item.get("headline_translated")
     detail_status_raw = _clean_optional_str(raw_item.get("detail_status"))
     detail_status = detail_status_raw
+    # The worker can time out before it records a failure. Legacy pending rows
+    # without a timestamp are also reclaimable on the next explicit POST.
+    requested = _maybe_epoch_seconds(raw_item.get("detail_requested_at"))
+    timed_out = detail_status == "pending" and (
+        requested is None or (DETAIL_PENDING_TIMEOUT_SECONDS > 0
+                              and requested + DETAIL_PENDING_TIMEOUT_SECONDS <= time.time())
+    )
+    if timed_out or (detail_status == "ready" and (
+        not summary_long.strip() or "要約を生成できませんでした" in summary_long
+    )):
+        detail_status = "failed"
     expires_epoch = _maybe_epoch_seconds(raw_item.get("detail_expires_at"))
     if (
         detail_status == "ready"
@@ -293,7 +321,7 @@ def _marshall_item(raw_item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         and expires_epoch <= time.time()
     ):
         detail_status = "stale"
-    detail_failure_reason = _clean_optional_str(raw_item.get("detail_failure_reason"))
+    detail_failure_reason = "timeout" if timed_out else _clean_optional_str(raw_item.get("detail_failure_reason"))
 
     is_ready = detail_status in {"ready", "stale"}
 
@@ -309,6 +337,7 @@ def _marshall_item(raw_item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "headline": raw_item.get("title") or "(タイトル不明)",
         "summaryLong": resolved_summary_long,
         "headlineJa": headline_translated or None,
+        "bodySource": _body_source(raw_item),
         "createdAt": created_at_iso,
         "updatedAt": updated_at_iso,
         "publishedAt": _clean_optional_str(raw_item.get("published_at")),
@@ -338,15 +367,8 @@ def _scan_clusters(limit: int) -> List[Dict[str, Any]]:
     table = _table()
     items: List[Dict[str, Any]] = []
     last_evaluated_key: Optional[Dict[str, Any]] = None
-    max_items = limit if limit and limit > 0 else None
-
-    while max_items is None or len(items) < max_items:
+    while True:
         scan_kwargs: Dict[str, Any] = {}
-        if max_items is not None:
-            remaining = max_items - len(items)
-            if remaining <= 0:
-                break
-            scan_kwargs["Limit"] = min(50, remaining)
         if last_evaluated_key:
             scan_kwargs["ExclusiveStartKey"] = last_evaluated_key
 
@@ -361,45 +383,27 @@ def _scan_clusters(limit: int) -> List[Dict[str, Any]]:
             cluster = _marshall_item(record)
             if cluster:
                 items.append(cluster)
-            if max_items is not None and len(items) >= max_items:
-                break
 
         last_evaluated_key = response.get("LastEvaluatedKey")
         if not last_evaluated_key:
             break
 
     items.sort(key=lambda item: item["updatedAt"], reverse=True)
-    return items
+    return items[:limit] if limit > 0 else items
 
 
 def _find_cluster_record(cluster_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    table = _table()
-    last_evaluated_key: Optional[Dict[str, Any]] = None
-
-    while True:
-        scan_kwargs: Dict[str, Any] = {
-            "Limit": 50,
-            "FilterExpression": Attr("sk").eq(f"ITEM#{cluster_id}"),
-        }
-        if last_evaluated_key is not None:
-            scan_kwargs["ExclusiveStartKey"] = last_evaluated_key
-
-        try:
-            response = table.scan(**scan_kwargs)
-        except (ClientError, BotoCoreError) as exc:
-            LOGGER.error("Failed to scan for cluster %s: %s", cluster_id, exc)
-            raise
-
-        for record in response.get("Items", []):
-            cluster = _marshall_item(record)
-            if cluster:
-                return cluster, record
-
-        last_evaluated_key = response.get("LastEvaluatedKey")
-        if not last_evaluated_key:
-            break
-
-    return None, None
+    # Dispatcher IDs end in a URL digest. Source names can contain hyphens.
+    match = re.fullmatch(r"([a-zA-Z0-9_-]+)-[0-9a-f]{32}", cluster_id)
+    if not match:
+        return None, None
+    record = _table().get_item(
+        Key={"pk": f"SOURCE#{match.group(1)}", "sk": f"ITEM#{cluster_id}"},
+        ConsistentRead=True,
+    ).get("Item")
+    if not record:
+        return None, None
+    return _marshall_item(record), record
 
 
 def _load_cluster_by_id(cluster_id: str) -> Optional[Dict[str, Any]]:
@@ -448,23 +452,27 @@ def _start_detail_generation(
     table = _table()
     requested_at = int(time.time())
 
+    attempt = uuid.uuid4().hex
+    key = {"pk": raw_item["pk"], "sk": raw_item["sk"]}
+    # Claim only the snapshot we inspected. Two callers may both observe
+    # a timed-out request, but only one can replace its attempt ID.
+    condition = ["attribute_exists(pk)"]
+    values = {":pending": "pending", ":now": requested_at, ":attempt": attempt}
+    for field in ("detail_status", "detail_request_id", "detail_requested_at", "detail_ready_at"):
+        if field in raw_item:
+            condition.append(f"{field} = :{field}")
+            values[f":{field}"] = raw_item[field]
+        else:
+            condition.append(f"attribute_not_exists({field})")
     try:
         table.update_item(
-            Key={
-                "pk": raw_item["pk"],
-                "sk": raw_item["sk"],
-            },
+            Key=key,
             UpdateExpression=(
-                "SET #detail_status = :pending "
+                "SET detail_status = :pending, detail_requested_at = :now, detail_request_id = :attempt "
                 "REMOVE detail_failed_at, detail_failure_reason"
             ),
-            ConditionExpression="attribute_not_exists(#detail_status) OR #detail_status <> :pending",
-            ExpressionAttributeNames={
-                "#detail_status": "detail_status",
-            },
-            ExpressionAttributeValues={
-                ":pending": "pending",
-            },
+            ConditionExpression=" AND ".join(condition),
+            ExpressionAttributeValues=values,
         )
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
@@ -488,6 +496,7 @@ def _start_detail_generation(
             "reason": "detail",
             "trigger": "on_demand_summary",
             "requested_at": requested_at,
+            "request_id": attempt,
         },
         "generate_detailed_summary": True,
     }
@@ -499,45 +508,14 @@ def _start_detail_generation(
             Payload=json.dumps(execution_input, ensure_ascii=False).encode("utf-8"),
         )
     except (ClientError, BotoCoreError) as exc:
+        mark_failed(table, key, attempt, "worker_invoke_failed")
         LOGGER.exception("Failed to invoke worker Lambda for cluster %s: %s", cluster["id"], exc)
         raise
 
+    cluster.update(detailStatus="pending", detailRequestedAt=_format_epoch(requested_at),
+                   detailFailedAt=None, detailFailureReason=None, summaryLong="")
     request_id = (response.get("ResponseMetadata") or {}).get("RequestId")
     return True, request_id
-
-
-def _is_detail_expired(raw_item: Dict[str, Any]) -> bool:
-    if DETAIL_TTL_SECONDS <= 0:
-        return False
-    expires_at = _maybe_epoch_seconds(raw_item.get("detail_expires_at"))
-    if expires_at is None:
-        return False
-    return expires_at <= time.time()
-
-
-def _mark_detail_failure(raw_item: Dict[str, Any], reason: str, *, cluster_id: Optional[str] = None) -> None:
-    table = _table()
-    failed_at = int(time.time())
-    table.update_item(
-        Key={
-            "pk": raw_item["pk"],
-            "sk": raw_item["sk"],
-        },
-        UpdateExpression="SET #detail_status = :failed, detail_failed_at = :failed_at, detail_failure_reason = :reason",
-        ExpressionAttributeNames={
-            "#detail_status": "detail_status",
-        },
-        ExpressionAttributeValues={
-            ":failed": "failed",
-            ":failed_at": failed_at,
-            ":reason": reason,
-        },
-    )
-    raw_item["detail_status"] = "failed"
-    raw_item["detail_failed_at"] = failed_at
-    raw_item["detail_failure_reason"] = reason
-    friendly_id = cluster_id or _normalise_id(raw_item.get("sk"), "ITEM#") or raw_item.get("sk")
-    _publish_alert(f"Detail generation failed for cluster={friendly_id}: {reason}")
 
 
 def _response(status_code: int, body: Any) -> Dict[str, Any]:
@@ -561,114 +539,47 @@ def _handle_detail_request(cluster_id: str) -> Dict[str, Any]:
     if not cluster or record is None:
         return _response(404, {"message": "Cluster not found"})
 
-    summaries = record.get("summaries") or {}
-    summary_long = (summaries.get("summary_long") or "").strip()
-    detail_status = _clean_optional_str(record.get("detail_status"))
-    now = time.time()
+    status = cluster["detailStatus"]
+    if status in {"ready", "pending"}:
+        return _response(200 if status == "ready" else 202, {
+            "status": status, "detailStatus": status, "cluster": cluster,
+        })
 
-    if summary_long and detail_status == "ready" and not _is_detail_expired(record):
-        return _response(
-            200,
-            {
-                "status": "ready",
-                "detailStatus": "ready",
-                "cluster": cluster,
-            },
-        )
+    if cluster["bodySource"] == "headline_only":
+        return _response(200, {"status": "headline_only", "detailStatus": status, "cluster": cluster})
 
-    if detail_status == "failed":
-        refreshed = _marshall_item(record) or cluster
-        return _response(
-            200,
-            {
-                "status": "failed",
-                "detailStatus": "failed",
-                "cluster": refreshed,
-            },
-        )
-
-    if detail_status == "pending":
-        requested_at = _maybe_epoch_seconds(record.get("detail_requested_at"))
-        if (
-            requested_at is not None
-            and DETAIL_PENDING_TIMEOUT_SECONDS > 0
-            and requested_at + DETAIL_PENDING_TIMEOUT_SECONDS <= now
-        ):
-            LOGGER.warning("Detail generation timed out for cluster %s; marking as failed", cluster_id)
-            try:
-                _mark_detail_failure(record, "timeout", cluster_id=cluster_id)
-            except Exception as exc:  # pylint: disable=broad-except
-                LOGGER.exception("Failed to mark detail failure for cluster %s: %s", cluster_id, exc)
-                return _response(500, {"message": "Failed to update detail status"})
-            refreshed = _marshall_item(record) or cluster
-            return _response(
-                200,
-                {
-                    "status": "failed",
-                    "detailStatus": "failed",
-                    "cluster": refreshed,
-                },
-            )
-        else:
-            return _response(
-                202,
-                {
-                    "status": "pending",
-                    "detailStatus": "pending",
-                    "cluster": cluster,
-                },
-            )
+    if status == "failed":
+        failed_at = _maybe_epoch_seconds(record.get("detail_failed_at")) or 0
+        retry_at = failed_at + 30
+        if cluster["detailFailureReason"] == "daily_limit":
+            retry_at = (int(failed_at) // 86400 + 1) * 86400
+        if time.time() < retry_at:
+            return _response(200, {"status": "failed", "detailStatus": "failed", "cluster": cluster})
 
     worker_lambda_arn, lambda_client = _get_worker_lambda_client()
     if not worker_lambda_arn or not lambda_client:
-        LOGGER.error("Detail generation pipeline is not configured (missing worker Lambda)")
         return _response(500, {"message": "Detail generation pipeline is not configured"})
-
-    had_existing_summary = bool(summary_long)
     try:
         started, invocation_request_id = _start_detail_generation(
-            cluster,
-            record,
-            worker_lambda_arn=worker_lambda_arn,
-            lambda_client=lambda_client,
+            cluster, record, worker_lambda_arn=worker_lambda_arn, lambda_client=lambda_client,
         )
-    except Exception as exc:  # pylint: disable=broad-except
-        LOGGER.exception("Failed to start detail generation for cluster %s: %s", cluster_id, exc)
-        try:
-            _mark_detail_failure(record, "worker_invoke_failed", cluster_id=cluster_id)
-        except Exception as mark_exc:  # pylint: disable=broad-except
-            LOGGER.warning("Unable to persist failure state for cluster %s: %s", cluster_id, mark_exc)
-        refreshed = _marshall_item(record) or cluster
-        return _response(
-            500,
-            {
-                "status": "failed",
-                "detailStatus": "failed",
-                "cluster": refreshed,
-            },
-        )
+        if not started:
+            # A concurrent request claimed or completed the job.
+            current = _load_cluster_by_id(cluster_id)
+            if not current:
+                return _response(404, {"message": "Cluster not found"})
+            state = current["detailStatus"]
+            return _response(202 if state == "pending" else 200, {
+                "status": state, "detailStatus": state, "cluster": current,
+            })
+    except (RuntimeError, ClientError, BotoCoreError):
+        LOGGER.exception("Failed to start detail generation for cluster %s", cluster_id)
+        return _response(500, {"message": "Failed to start detail generation"})
 
-    if not started:
-        return _response(
-            202,
-            {
-                "status": "pending",
-                "detailStatus": "pending",
-                "cluster": cluster,
-            },
-        )
-
-    payload = {
-        "status": "refreshing" if had_existing_summary else "started",
-        "detailStatus": "pending",
-        "cluster": {
-            **cluster,
-            "detailStatus": "pending",
-        },
-    }
-    if invocation_request_id:
-        payload["workerRequestId"] = invocation_request_id
-    return _response(202, payload)
+    return _response(202, {
+        "status": "refreshing" if status == "stale" else "started",
+        "detailStatus": "pending", "cluster": cluster, "workerRequestId": invocation_request_id,
+    })
 
 
 def handle(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:

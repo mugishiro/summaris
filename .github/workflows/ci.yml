@@ -49,10 +49,16 @@ jobs:
         run: npm ci
       - name: Lint
         run: npm run lint
+      - name: Type-check application and tests
+        run: npm run typecheck
       - name: Run unit tests without a deployed API
         run: npm test
       - name: Build static site
         run: npm run build:static
+      - name: Install headless Chromium
+        run: npx playwright install --with-deps --only-shell chromium
+      - name: Test the exported site with a local API fixture
+        run: npm run test:browser
       - uses: actions/upload-artifact@v4
         with:
           name: frontend-static

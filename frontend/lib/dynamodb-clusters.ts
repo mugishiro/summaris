@@ -3,32 +3,9 @@ import 'server-only';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, ScanCommand, type ScanCommandInput } from '@aws-sdk/lib-dynamodb';
 
+import { ensureStraitsTimesLink } from './article-url';
 import type { ClusterSummary } from './types';
 import { getSourceMetadata } from './source-catalog';
-
-function ensureStraitsTimesLink(url?: string | null): string | undefined {
-  if (!url) {
-    return undefined;
-  }
-  try {
-    const parsed = new URL(url);
-    if (!parsed.hostname.toLowerCase().endsWith('straitstimes.com')) {
-      return url;
-    }
-    let updated = false;
-    if (!parsed.searchParams.has('utm_source')) {
-      parsed.searchParams.set('utm_source', 'rss');
-      updated = true;
-    }
-    if (!parsed.searchParams.has('utm_medium')) {
-      parsed.searchParams.set('utm_medium', 'referral');
-      updated = true;
-    }
-    return updated ? parsed.toString() : url;
-  } catch {
-    return url;
-  }
-}
 
 const TABLE_NAME =
   process.env.NEWS_SUMMARY_TABLE_NAME ??
@@ -84,6 +61,13 @@ type RawSummaryItem = {
   title?: string;
   link?: string;
   headline_translated?: string;
+  expires_at?: number;
+  metrics?: {
+    body_unavailable?: number;
+    fallback?: string;
+    fetch_seconds?: number;
+    sources?: string[];
+  };
   detail_status?: string;
   detail_requested_at?: number | string;
   detail_ready_at?: number | string;
@@ -233,7 +217,15 @@ function cleanOptionalText(value: unknown): string | undefined {
   return coerced.length > 0 ? coerced : undefined;
 }
 
+function bodySource(metrics: RawSummaryItem['metrics']): ClusterSummary['bodySource'] {
+  if (metrics?.body_unavailable) return 'headline_only';
+  if (metrics?.fallback === 'rss') return 'rss';
+  if (metrics?.fetch_seconds !== undefined && !metrics.sources?.includes('rss')) return 'article';
+  return 'unknown';
+}
+
 function marshallItem(raw: RawSummaryItem): ClusterSummary | null {
+  if (raw.expires_at !== undefined && raw.expires_at * 1000 <= Date.now()) return null;
   const sourceId = normaliseId(raw.pk, 'SOURCE#');
   const itemId = normaliseId(raw.sk, 'ITEM#');
   if (!sourceId || !itemId) {
@@ -272,6 +264,7 @@ function marshallItem(raw: RawSummaryItem): ClusterSummary | null {
     id: itemId,
     headline: raw.title ?? '(タイトル不明)',
     headlineJa: raw.headline_translated ?? undefined,
+    bodySource: bodySource(raw.metrics),
     summaryLong: resolvedSummaryLong,
     createdAt: createdAt.toISOString(),
     updatedAt: updatedAt.toISOString(),

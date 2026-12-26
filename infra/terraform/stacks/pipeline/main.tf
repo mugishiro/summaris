@@ -324,6 +324,13 @@ data "aws_iam_policy_document" "lambda_inline" {
   }
 
   statement {
+    sid       = "ReadArchivedArticles"
+    effect    = "Allow"
+    actions   = ["s3:GetObject"]
+    resources = ["${module.raw_archive_bucket.bucket_arn}/raw/*"]
+  }
+
+  statement {
     sid    = "AmazonTranslate"
     effect = "Allow"
     actions = [
@@ -478,29 +485,19 @@ module "lambda_dispatcher" {
   runtime          = "python3.11"
   filename         = local.lambda_packages.dispatcher
   source_code_hash = filebase64sha256(local.lambda_packages.dispatcher)
-  timeout          = 15
+  timeout          = 55
 
   environment = {
-    RAW_QUEUE_URL      = module.raw_queue.queue_url
-    SUMMARY_TABLE_NAME = module.summary_table.name
+    RAW_QUEUE_URL       = module.raw_queue.queue_url
+    SUMMARY_TABLE_NAME  = module.summary_table.name
+    SOURCE_STATUS_TABLE = module.source_status_table.name
   }
 
   tags = merge(var.default_tags, { Service = "dispatcher" })
 }
 
-module "lambda_postprocess" {
-  count  = var.enable_lambda_deployment ? 1 : 0
-  source = "../../modules/lambda_function"
-
-  function_name    = "${local.project_prefix}-store"
-  role_arn         = aws_iam_role.lambda[0].arn
-  handler          = "handler.lambda_handler"
-  runtime          = "python3.11"
-  filename         = local.lambda_packages.postprocess
-  source_code_hash = filebase64sha256(local.lambda_packages.postprocess)
-  timeout          = 240
-
-  environment = {
+locals {
+  storage_environment = {
     SUMMARY_TABLE_NAME                   = module.summary_table.name
     RAW_BUCKET_NAME                      = module.raw_archive_bucket.bucket_name
     ENABLE_TITLE_TRANSLATION             = tostring(var.enable_title_translation)
@@ -518,6 +515,21 @@ module "lambda_postprocess" {
     CLOUDFLARE_TRANSLATE_SOURCE_LANG     = var.cloudflare_translate_source_lang
     CLOUDFLARE_API_TOKEN_SECRET_NAME     = var.cloudflare_api_token_secret_name
   }
+}
+
+module "lambda_postprocess" {
+  count  = var.enable_lambda_deployment ? 1 : 0
+  source = "../../modules/lambda_function"
+
+  function_name    = "${local.project_prefix}-store"
+  role_arn         = aws_iam_role.lambda[0].arn
+  handler          = "handler.lambda_handler"
+  runtime          = "python3.11"
+  filename         = local.lambda_packages.postprocess
+  source_code_hash = filebase64sha256(local.lambda_packages.postprocess)
+  timeout          = 240
+
+  environment = local.storage_environment
 
   tags = merge(var.default_tags, { Service = "postprocess" })
 }
@@ -534,14 +546,14 @@ module "lambda_queue_worker" {
   source_code_hash = filebase64sha256(local.lambda_packages.queue_worker)
   timeout          = 240
 
-  environment = {
+  environment = merge(local.storage_environment, {
+    # Retain legacy settings for a safe in-place upgrade and rollback.
     COLLECTOR_LAMBDA_ARN    = local.collector_arn
     PREPROCESSOR_LAMBDA_ARN = local.preprocessor_arn
-    SUMMARIZER_LAMBDA_ARN   = local.summarizer_arn
     STORE_LAMBDA_ARN        = local.store_arn
-    SUMMARY_TABLE_NAME      = module.summary_table.name
+    SUMMARIZER_LAMBDA_ARN   = local.summarizer_arn
     ALERT_TOPIC_ARN         = aws_sns_topic.alerts.arn
-  }
+  })
 
   tags = merge(var.default_tags, { Service = "queue-worker" })
 }
@@ -732,11 +744,7 @@ module "pipeline_state_machine" {
   definition = templatefile(
     "${path.module}/../../modules/stepfunctions/pipeline.asl.json",
     {
-      CollectorLambdaArn  = local.collector_arn
-      CheckerLambdaArn    = local.checker_arn
       DispatcherLambdaArn = local.dispatcher_arn
-      StoreLambdaArn      = local.store_arn
-      WorkerLambdaArn     = local.queue_worker_arn
     }
   )
 

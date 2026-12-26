@@ -2,6 +2,7 @@ export interface ClusterSummary {
   id: string;
   headline: string;
   headlineJa?: string;
+  bodySource?: 'article' | 'rss' | 'headline_only' | 'unknown';
   sources: Array<{
     id: string;
     name: string;

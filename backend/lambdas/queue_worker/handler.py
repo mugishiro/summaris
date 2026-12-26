@@ -1,45 +1,37 @@
-"""Pipeline worker Lambda.
-
-This function orchestrates the end-to-end processing for a single news item.
-It can be invoked directly (Pipeline Step Functions, Content API) or via SQS
-events emitted by the dispatcher. The worker sequentially invokes the existing
-functional Lambdas (collector → preprocessor → summarizer → postprocess) and
-returns the final payload.
-"""
+"""Process one feed item or an on-demand summary request."""
 from __future__ import annotations
 
 import json
 import logging
 import os
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+
+
+try:
+    from backend.lambdas.collector import handler as collector
+    from backend.lambdas.postprocess import handler as postprocess
+    from backend.lambdas.shared.detail import mark_failed
+except ModuleNotFoundError:
+    import collector
+    import postprocess
+    from shared.detail import mark_failed
 
 
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
 
-
-def _env(name: str) -> str:
-    value = (os.getenv(name) or "").strip()
-    if not value:
-        raise RuntimeError(f"{name} must be configured")
-    return value
-
-
-STEP_DEFINITIONS: Tuple[Tuple[str, str], ...] = (
-    ("collector", _env("COLLECTOR_LAMBDA_ARN")),
-    ("preprocessor", _env("PREPROCESSOR_LAMBDA_ARN")),
-    ("summarizer", _env("SUMMARIZER_LAMBDA_ARN")),
-    ("postprocess", _env("STORE_LAMBDA_ARN")),
-)
-
+SUMMARIZER_ARN = os.environ["SUMMARIZER_LAMBDA_ARN"]
 SUMMARY_TABLE_NAME = (os.getenv("SUMMARY_TABLE_NAME") or "").strip()
 ALERT_TOPIC_ARN = (os.getenv("ALERT_TOPIC_ARN") or "").strip()
+# Longer than the worker's 240s timeout, shorter than SQS visibility (300s).
+INGEST_LEASE_SECONDS = 255
 
-lambda_client = boto3.client("lambda")
+lambda_client = boto3.client("lambda", config=Config(read_timeout=130, retries={"total_max_attempts": 1}))
 dynamodb = boto3.resource("dynamodb") if SUMMARY_TABLE_NAME else None
 sns_client = boto3.client("sns") if ALERT_TOPIC_ARN else None
 
@@ -114,21 +106,8 @@ def _mark_detail_failure(payload: Dict[str, Any], reason: str) -> bool:
         return False
 
     table = dynamodb.Table(SUMMARY_TABLE_NAME)
-    now = int(time.time())
     try:
-        table.update_item(
-            Key=key,
-            UpdateExpression=(
-                "SET #detail_status = :failed, detail_failed_at = :failed_at, detail_failure_reason = :reason"
-            ),
-            ExpressionAttributeNames={"#detail_status": "detail_status"},
-            ExpressionAttributeValues={
-                ":failed": "failed",
-                ":failed_at": now,
-                ":reason": reason[:500],
-            },
-        )
-        return True
+        return mark_failed(table, key, payload["request_context"]["request_id"], reason)
     except (ClientError, BotoCoreError) as exc:
         LOGGER.warning("Failed to update detail failure status: %s", exc)
         return False
@@ -147,52 +126,86 @@ def _publish_alert(message: str, *, subject: str = "Detail generation failure") 
         LOGGER.warning("Failed to publish failure alert: %s", exc)
 
 
-def _handle_pipeline_failure(
-    payload: Dict[str, Any],
-    step_name: str,
-    error: Exception,
-    *,
-    detail_request: bool,
-) -> None:
-    LOGGER.error("%s step failed for item=%s: %s", step_name, (payload.get("item") or {}).get("id"), error)
-    if not detail_request:
-        return
-    reason = f"{step_name} failed: {error}"
-    updated = _mark_detail_failure(payload, reason)
-    message = (
-        f"Detail generation failed at {step_name} for source={ (payload.get('source') or {}).get('id') } "
-        f"item={ (payload.get('item') or {}).get('id') }: {error}"
-    )
-    if not updated:
-        LOGGER.warning("Detail failure alert could not update DynamoDB record")
-    _publish_alert(message)
+def _load_article(payload: Dict[str, Any], detail: bool) -> Dict[str, Any]:
+    """Read the normalized text that was archived on initial ingestion."""
+    if detail and postprocess.RAW_BUCKET:
+        key = f"raw/{payload['source']['id']}/{payload['item']['id']}.txt"
+        try:
+            obj = postprocess.s3_client.get_object(Bucket=postprocess.RAW_BUCKET, Key=key)
+            with obj["Body"] as stream:
+                body = stream.read(collector.MAX_ARTICLE_BYTES).decode("utf-8", errors="ignore")
+            if body.strip():
+                LOGGER.info("Reusing archived body for item=%s", payload["item"]["id"])
+                return {**payload, "article_body": body, "metrics": {"archive_hit": True}}
+        except (ClientError, BotoCoreError, OSError) as exc:
+            LOGGER.info("Archive unavailable, fetching original: %s", exc)
+    return collector.handle(payload, None)
+
+
+def _claim_ingestion(key: Dict[str, str]) -> bool:
+    """Keep short-lived claims out of the public articles table."""
+    if not postprocess.SOURCE_STATUS_TABLE:
+        raise RuntimeError("SOURCE_STATUS_TABLE is required for ingestion")
+    now = int(time.time())
+    try:
+        dynamodb.Table(postprocess.SOURCE_STATUS_TABLE).put_item(
+            Item={"pk": key["pk"], "sk": f"INGEST#{key['sk']}", "expires_at": now + INGEST_LEASE_SECONDS},
+            ConditionExpression="attribute_not_exists(pk) OR expires_at <= :now",
+            ExpressionAttributeValues={":now": now},
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        raise
+    return True
 
 
 def _run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
-    current = payload
-    detail_request = _is_detail_request(payload)
-    for step_name, function_arn in STEP_DEFINITIONS:
-        LOGGER.info("Executing %s step for item=%s", step_name, (current.get("item") or {}).get("id"))
-        try:
-            current = _invoke_lambda(function_arn, current)
-        except Exception as exc:  # pylint: disable=broad-except
-            _handle_pipeline_failure(payload, step_name, exc, detail_request=detail_request)
-            raise
-    return current
+    detail = _is_detail_request(payload)
+    attempt = (payload.get("request_context") or {}).get("request_id")
+    key = _detail_item_key(payload)
+    if dynamodb and key:
+        # Check the saved article *after* claiming. An old delivery can arrive
+        # long after an earlier worker has finished and its lease has expired.
+        claimed = detail or _claim_ingestion(key)
+        existing = dynamodb.Table(SUMMARY_TABLE_NAME).get_item(Key=key, ConsistentRead=True).get("Item", {})
+        if detail and attempt and (existing.get("detail_request_id") != attempt
+                                   or existing.get("detail_status") != "pending"):
+            return {"status": "superseded"}
+        if not detail and existing:
+            return {"status": "duplicate"}
+        if not claimed:
+            # Acknowledge only committed articles. SQS can retry after the
+            # visibility timeout even if the first worker crashes.
+            raise RuntimeError("Article ingestion is already in progress")
+
+    step = "collector"
+    try:
+        current = _load_article(payload, detail)
+        if detail:
+            step = "summarizer"
+            current = _invoke_lambda(SUMMARIZER_ARN, current)
+        step = "postprocess"
+        return postprocess.handle(current, None)
+    except Exception as exc:
+        LOGGER.exception("%s failed for item=%s", step, payload.get("item", {}).get("id"))
+        if detail and attempt:
+            reason = "daily_limit" if "本日の要約生成の上限" in str(exc) else f"{step}_failed"
+            if _mark_detail_failure(payload, reason):
+                if reason != "daily_limit":
+                    _publish_alert(f"Detail generation failed at {step} for {key}")
+                # A controlled failure is retried by explicit user action only.
+                return {"status": "failed", "reason": reason}
+        raise
 
 
 def _process_records(records: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
     for record in records:
-        body = record.get("body")
-        if not body:
-            LOGGER.warning("Skipping SQS record without body")
-            continue
-        try:
-            payload = json.loads(body)
-        except json.JSONDecodeError:
-            LOGGER.warning("Skipping SQS record with invalid JSON body: %s", body[:200])
-            continue
+        # Invalid records must reach the DLQ instead of being acknowledged.
+        payload = json.loads(record["body"])
+        if not _detail_item_key(payload) or _is_detail_request(payload):
+            raise ValueError("Expected an ingestion record with both source and item IDs")
         result = _run_pipeline(payload)
         results.append(
             {

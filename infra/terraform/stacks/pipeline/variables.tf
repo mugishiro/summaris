@@ -335,13 +335,13 @@ variable "title_translation_provider" {
 variable "title_translation_model_id" {
   description = "Bedrock model or inference profile used for headline translation"
   type        = string
-  default     = "global.anthropic.claude-haiku-4-5-20251001-v1:0"
+  default     = "apac.amazon.nova-lite-v1:0"
 }
 
 variable "max_daily_title_translations" {
   description = "Maximum paid headline translation attempts per UTC day; zero disables paid translation"
   type        = number
-  default     = 1000
+  default     = 700
   validation {
     condition     = var.max_daily_title_translations >= 0 && floor(var.max_daily_title_translations) == var.max_daily_title_translations
     error_message = "The daily limit must be a nonnegative integer."

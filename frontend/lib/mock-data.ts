@@ -51,7 +51,7 @@ export const mockClusters: ClusterSummary[] = [
       {
         id: 'nhk-news',
         name: 'NHK News',
-        url: 'https://www3.nhk.or.jp/news/'
+        url: 'https://news.web.nhk/newsweb/'
       }
     ]
   },

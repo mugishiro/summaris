@@ -11,6 +11,8 @@
     "format": "prettier --check .",
     "format:fix": "prettier --write .",
     "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "test:browser": "playwright test tests/browser --workers=1 --output=../build/playwright",
     "build:static": "node scripts/build-static.mjs"
   },
   "keywords": [],
@@ -25,6 +27,7 @@
     "zod": "^4.1.12"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.2",
     "@types/node": "^24.7.2",
     "@types/react": "^19.2.2",
     "autoprefixer": "^10.4.21",
