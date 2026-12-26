@@ -44,6 +44,7 @@ locals {
       dispatcher   = var.dispatcher_package
       queue_worker = var.queue_worker_package
       content_api  = var.content_api_package
+      monitor      = var.monitor_package
     } : name => coalesce(package, "${path.module}/../../../../dist/${name}.zip")
   }
 }

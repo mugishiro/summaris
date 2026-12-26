@@ -86,6 +86,12 @@ variable "content_api_package" {
   default     = null
 }
 
+variable "monitor_package" {
+  description = "Optional path to the pipeline monitor Lambda ZIP"
+  type        = string
+  default     = null
+}
+
 variable "raw_archive_suffix" {
   description = "Optional fixed suffix for the raw archive bucket to avoid recreation"
   type        = string

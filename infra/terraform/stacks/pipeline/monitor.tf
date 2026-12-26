@@ -7,7 +7,6 @@ variable "enable_pipeline_monitor" {
 locals {
   monitor_enabled = var.enable_lambda_deployment && var.enable_pipeline_monitor
   monitor_name    = "${local.project_prefix}-monitor"
-  monitor_zip     = "${path.module}/../../../../dist/monitor.zip"
 }
 
 resource "aws_cloudwatch_log_group" "monitor" {
@@ -73,8 +72,8 @@ module "lambda_monitor" {
   source           = "../../modules/lambda_function"
   function_name    = local.monitor_name
   role_arn         = aws_iam_role.monitor[0].arn
-  filename         = local.monitor_zip
-  source_code_hash = filebase64sha256(local.monitor_zip)
+  filename         = local.lambda_packages.monitor
+  source_code_hash = filebase64sha256(local.lambda_packages.monitor)
   timeout          = 90
   memory_size      = 256
   environment = {
