@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from backend.lambdas.postprocess import handler as postprocess  # noqa: E402
+from backend.services import postprocess  # noqa: E402
 
 
 def _stored():

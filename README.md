@@ -62,8 +62,8 @@ GitHub Actions runs backend tests with test credentials, mocked API client tests
 - Deutsche Welle (every 6 hours)
 - EL PAIS (every 6 hours)
 - The Straits Times (every 6 hours)
-- The Times of India (every 6 hours)
-- AllAfrica Latest (every 6 hours)
+- The Times of India (every 6 hours, up to 50 articles)
+- [AllAfrica Latest](https://allafrica.com/tools/headlines/rdf/latest/headlines.rdf) (every 6 hours)
 
 ## Architecture
 
@@ -73,13 +73,15 @@ EventBridge Scheduler runs each source every six hours. Step Functions runs a si
 Dispatcher task with up to two retries. Dispatcher uses conditional GET with ETag
 and Last-Modified when available, with an unconditional refresh after 24 hours.
 It parses RSS, RDF and Atom, normalizes links, checks IDs in DynamoDB batches
-and enqueues at most 20 articles per source per run. Overflow goes into the
+and enqueues up to 20 articles per source per run by default. A source can
+override this with `settings.max_new_items` (an integer from 1 to 50). The
+Times of India uses 50 to accommodate its larger feed. Overflow goes into the
 source status table under `DEFERRED#<article-id>`, including the feed excerpt.
 The next run considers older pending batches first, including on a 304 or
 an empty feed. It removes a temporary record after SQS accepts the article
 or a consistent read confirms it is stored. Entries expire 48 hours after
 publication, or after first deferral for undated entries. An ongoing arrival
-rate above 20 per interval can still leave articles unprocessed at expiry.
+rate above the source's limit can still leave articles unprocessed at expiry.
 HTTP and XML failures are retried.
 
 SQS delivers one article per invocation of Queue Worker. The worker package
@@ -135,7 +137,11 @@ The production example enables `enable_pipeline_monitor`. EventBridge calls
 the monitor Lambda every hour at minute 45. It checks the public page and
 list API, pending summaries, queue counts and timestamps by source. A stale
 feed or ingestion older than 24 hours raises an issue. Undated feeds rely on
-ingestion and check times. Two consecutive nonempty raw-queue readings also
+ingestion and check times. Check `feeds[source].stale_on_download` in the
+report to see whether the newest publication was already over 24 hours old
+on the last recent full download of a nonempty feed. An HTTP 304 advances
+`checked` without changing `fetched`. Compare `entries`, `enqueued` and
+`deferred` before retrying a feed. Two consecutive nonempty raw-queue readings also
 raise an issue. The monitor cannot consume messages or invoke Bedrock.
 
 Check `/aws/lambda/prod-news-monitor` in CloudWatch Logs for the latest report
@@ -148,9 +154,11 @@ and metric alarms use the separate `enable_monitoring` setting.
 Run `python3 backend/tools/check_pipeline.py` to check current queue sizes,
 article status and feed freshness without writing to AWS. A nonzero exit
 indicates issues. To inspect failed deliveries, run
-`python3 backend/tools/inspect_dlq.py --limit 120`. It receives a bounded
+`python3 backend/tools/inspect_dlq.py --limit 120 --check-stored`. It receives a bounded
 sample, hiding each sampled message for 60 seconds. It never deletes or
-redrives messages. Check the article ID, publication time and worker logs
+redrives messages. The optional storage check deduplicates the IDs of recent
+articles and confirms unexpired records with consistent DynamoDB reads.
+Check the article ID, publication time and worker logs
 before retrying. Do not replay expired articles or permanent access denials.
 
 Run `python3 backend/package_lambdas.py` to build the five active packages.
@@ -163,7 +171,10 @@ for cached pages.
 ## Directories
 | Path | Role |
 | --- | --- |
-| `backend/` | Lambda functions |
+| `backend/lambdas/` | Five Lambda entry points, one directory per deployed function |
+| `backend/services/` | Article collection and storage, packaged with Queue Worker |
+| `backend/shared/` | Shared feed, URL, translation and storage helpers |
+| `backend/tools/` | Pipeline checks, DLQ inspection and headline backfill |
 | `frontend/` | Next.js 15 App Router |
 | `infra/terraform/` | Terraform stack |
 

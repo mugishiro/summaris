@@ -88,6 +88,7 @@ variable "scheduler_sources" {
     settings = optional(object({
       threshold_seconds = optional(number)
       force_fetch       = optional(bool)
+      max_new_items     = optional(number)
     }))
   }))
   default = []

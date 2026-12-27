@@ -33,6 +33,7 @@ terraform.tfstate
 terraform.tfstate.*
 
 # AWS credentials or overrides (do not commit real values)
+/.local/dlq/
 *.tfvars
 *.tfvars.json
 !*.example.tfvars

@@ -9,8 +9,8 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-LAMBDAS = ROOT / "backend" / "lambdas"
-# Collector and postprocess are Python modules bundled into the worker.
+BACKEND = ROOT / "backend"
+LAMBDAS = BACKEND / "lambdas"
 DEPLOYABLE = ("content_api", "dispatcher", "monitor", "queue_worker", "summarizer")
 
 
@@ -35,18 +35,24 @@ def main() -> None:
             shutil.copytree(dependencies, staging,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "bin"))
             shutil.copy2(source, staging / "handler.py")
-            shutil.copytree(LAMBDAS / "shared", staging / "shared",
-                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            if source.parent.name == "queue_worker":
-                for module in ("collector", "postprocess"):
-                    shutil.copy2(LAMBDAS / module / "handler.py", staging / f"{module}.py")
+            # Preserve the same package imports in tests and in Lambda.
+            if source.parent.name != "monitor":
+                package = staging / "backend"
+                package.mkdir()
+                shutil.copy2(BACKEND / "__init__.py", package)
+                modules = ("shared", "services") if source.parent.name == "queue_worker" else ("shared",)
+                for module in modules:
+                    shutil.copytree(BACKEND / module, package / module,
+                                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             target = output / f"{source.parent.name}.zip"
-            with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+            pending = target.with_suffix(".zip.tmp")
+            with zipfile.ZipFile(pending, "w", zipfile.ZIP_DEFLATED) as archive:
                 for path in sorted(staging.rglob("*")):
                     if path.is_file():
                         info = zipfile.ZipInfo(path.relative_to(staging).as_posix())
                         info.external_attr = 0o100644 << 16
                         archive.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+            pending.replace(target)
             print(f"Built {target.relative_to(ROOT)}")
 
 

@@ -57,16 +57,27 @@ def check_pipeline(articles, status, sources, waiting, dlq, now, pending_timeout
         if now - latest.get(name, 0) > STALE_SECONDS:
             issues.append(f"no_ingestion:{name}")
         row = status.get_item(Key={"pk": f"SOURCE#{name}", "sk": f"FEED#{url}"}).get("Item", {})
-        checked = int(row.get("checked_at", row.get("fetched_at", 0)))
+        fetched = int(row.get("fetched_at", 0))
+        checked = int(row.get("checked_at", fetched))
         published = int(row.get("latest_published_at", 0))
-        if not checked or now - checked > STALE_SECONDS:
+        entries = int(row["entries"]) if "entries" in row else None
+        check_missing = not checked or now - checked > STALE_SECONDS
+        stale = bool(published and now - published > STALE_SECONDS)
+        if check_missing:
             issues.append(f"no_check:{name}")
-        if published and now - published > STALE_SECONDS:
+        if stale:
             issues.append(f"stale_feed:{name}")
-        if row.get("entries") == 0:
+        if entries == 0:
             issues.append(f"empty_feed:{name}")
-        feeds[name] = {"checked": checked, "published": published, "ingested": latest.get(name, 0),
-                       "deferred": int(row.get("deferred", 0))}
+        # A conditional 304 updates checked_at only. Attribute stale dates to the
+        # feed only after a successful, recent download of a nonempty document.
+        feeds[name] = {
+            "checked": checked, "fetched": fetched, "published": published,
+            "ingested": latest.get(name, 0), "entries": entries,
+            "enqueued": int(row.get("enqueued", 0)), "deferred": int(row.get("deferred", 0)),
+            "stale_on_download": bool(stale and not check_missing and entries and fetched
+                                      and now - fetched <= STALE_SECONDS and fetched - published > STALE_SECONDS),
+        }
     return {"issues": issues, "articles": dict(counts), "feeds": feeds, "queue": waiting, "dlq": dlq}
 
 

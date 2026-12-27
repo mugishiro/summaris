@@ -1,4 +1,4 @@
-"""Fetch a feed conditionally and enqueue up to 20 new articles per source."""
+"""Fetch a feed conditionally and enqueue new articles within its configured limit."""
 from __future__ import annotations
 
 import json
@@ -17,14 +17,9 @@ from urllib.parse import urlparse
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-try:
-    from backend.lambdas.shared.url import ensure_source_link, normalize_url
-    from backend.lambdas.shared import backlog
-    from backend.lambdas.shared.feeds import resolve_feed_url as _resolve_feed_url
-except ModuleNotFoundError:
-    from shared import backlog
-    from shared.url import ensure_source_link, normalize_url
-    from shared.feeds import resolve_feed_url as _resolve_feed_url
+from backend.shared.url import ensure_source_link, normalize_url
+from backend.shared import backlog
+from backend.shared.feeds import resolve_feed_url as _resolve_feed_url
 
 
 LOGGER = logging.getLogger(__name__)
@@ -34,7 +29,8 @@ RAW_QUEUE_URL = os.getenv("RAW_QUEUE_URL", "")
 FEED_USER_AGENT = os.getenv("DISPATCHER_FEED_USER_AGENT", "news-summary-dispatcher/0.1")
 SUMMARY_TABLE_NAME = os.getenv("SUMMARY_TABLE_NAME", "")
 STATUS_TABLE_NAME = os.getenv("SOURCE_STATUS_TABLE", "")
-MAX_NEW_ITEMS = 20
+DEFAULT_NEW_ITEMS = 20
+MAX_NEW_ITEMS = 50
 
 sqs = boto3.client("sqs")
 dynamodb = boto3.resource("dynamodb")
@@ -191,6 +187,9 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         return result
 
     source_id = event["source"]["id"]
+    limit = event.get("max_new_items", DEFAULT_NEW_ITEMS)
+    if type(limit) is not int or not 1 <= limit <= MAX_NEW_ITEMS:
+        raise ValueError(f"max_new_items must be an integer between 1 and {MAX_NEW_ITEMS}")
     endpoint = event.get("endpoint", {}).get("url")
     direct = event.get("item", {}).get("link")
     feed_url = _resolve_feed_url(direct or endpoint, endpoint)
@@ -215,7 +214,7 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     known = _known_ids(source_id, list(candidates.values()))
     new = [item for key, item in candidates.items() if key not in known]
     result.update(feed_url=feed_url, duplicates_skipped=len(known))
-    selected, overflow = new[:MAX_NEW_ITEMS], new[MAX_NEW_ITEMS:]
+    selected, overflow = new[:limit], new[limit:]
     if checkpoint:
         backlog.defer(status_table, source_id, overflow, pending, now)
     for item in selected:
@@ -227,7 +226,6 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         result["enqueued"] = True
         result["messages_enqueued"] += 1
         LOGGER.info("Enqueued source=%s item=%s message_id=%s", source_id, item["id"], message["message_id"])
-
 
     result["deferred"] = len(overflow)
     if status_table and checkpoint:

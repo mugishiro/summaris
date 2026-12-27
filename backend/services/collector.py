@@ -13,11 +13,7 @@ from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Dict
 
-
-try:
-    from backend.lambdas.shared.feeds import resolve_feed_url as _resolve_feed_url
-except ModuleNotFoundError:
-    from shared.feeds import resolve_feed_url as _resolve_feed_url
+from backend.shared.feeds import resolve_feed_url as _resolve_feed_url
 
 
 LOGGER = logging.getLogger(__name__)
@@ -408,16 +404,8 @@ def _fetch_feed_entry_text(feed_url: str | None, target_link: str) -> str | None
     return None
 
 
-def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
-    """
-    Lambda entrypoint for Step Functions Task state.
-
-    Expected input:
-    {
-      "source": {"id": "...", "name": "..."},
-      "item": {"link": "...", "title": "..."}
-    }
-    """
+def collect(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Collect a normalized article or the best available publisher excerpt."""
     start = time.time()
     item = dict(event.get("item", {}))
     url = item.get("link")
@@ -515,15 +503,3 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         "metrics": metrics,
         "request_context": event.get("request_context"),
     }
-
-
-def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
-    """
-    Compatibility wrapper for AWS Lambda console.
-
-    Step Functions uses `handle` for clarity; this wrapper allows
-    direct Lambda testing.
-    """
-    if isinstance(event, str):
-        event = json.loads(event)
-    return handle(event, context)

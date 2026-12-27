@@ -11,17 +11,9 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-
-try:
-    from backend.lambdas.collector import handler as collector
-    from backend.lambdas.postprocess import handler as postprocess
-    from backend.lambdas.shared.exceptions import DailySummaryLimitExceeded
-    from backend.lambdas.shared.detail import mark_failed
-except ModuleNotFoundError:
-    import collector
-    import postprocess
-    from shared.exceptions import DailySummaryLimitExceeded
-    from shared.detail import mark_failed
+from backend.services import collector, postprocess
+from backend.shared.exceptions import DailySummaryLimitExceeded
+from backend.shared.detail import mark_failed
 
 
 LOGGER = logging.getLogger(__name__)
@@ -147,7 +139,7 @@ def _load_article(payload: Dict[str, Any], detail: bool) -> Dict[str, Any]:
                 return {**payload, "article_body": body, "metrics": {"archive_hit": True}}
         except (ClientError, BotoCoreError, OSError) as exc:
             LOGGER.info("Archive unavailable, fetching original: %s", exc)
-    return collector.handle(payload, None)
+    return collector.collect(payload)
 
 
 def _claim_ingestion(key: Dict[str, str]) -> bool:
@@ -194,7 +186,7 @@ def _run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
             step = "summarizer"
             current = _invoke_lambda(SUMMARIZER_ARN, current)
         step = "postprocess"
-        return postprocess.handle(current, None)
+        return postprocess.store(current)
     except Exception as exc:
         LOGGER.exception("%s failed for item=%s", step, payload.get("item", {}).get("id"))
         if detail and attempt:

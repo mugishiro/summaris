@@ -73,6 +73,9 @@ resource "aws_scheduler_schedule" "this" {
         } : {},
         each.value.settings != null && try(each.value.settings.force_fetch, null) != null ? {
           force_fetch = each.value.settings.force_fetch
+        } : {},
+        try(each.value.settings.max_new_items, null) != null ? {
+          max_new_items = each.value.settings.max_new_items
         } : {}
       )
     )

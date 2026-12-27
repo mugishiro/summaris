@@ -12,8 +12,8 @@ os.environ.setdefault("SUMMARIZER_LAMBDA_ARN", "arn:aws:lambda:summarizer")
 
 from backend.lambdas.content_api import handler as api
 from backend.lambdas.queue_worker import handler as worker
-from backend.lambdas.postprocess import handler as store
-from backend.lambdas.shared.detail import mark_failed
+from backend.services import postprocess as store
+from backend.shared.detail import mark_failed
 
 SOURCE = "times-of-india"
 ID = SOURCE + "-" + "a" * 32

@@ -18,7 +18,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from backend.lambdas.shared.headlines import cached_translation, title_hash, translate_headline  # noqa: E402
+from backend.shared.headlines import cached_translation, title_hash, translate_headline  # noqa: E402
 
 
 def main() -> None:

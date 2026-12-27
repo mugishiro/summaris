@@ -14,22 +14,13 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-try:
-    from backend.lambdas.shared.exceptions import ConfigurationError, DailySummaryLimitExceeded, ExternalServiceError
-    from backend.lambdas.shared.config import get_int_env as _get_int_env, get_float_env as _get_float_env
-    from backend.lambdas.shared.cloudflare import (
-        CloudflareIntegrationError,
-        call_cloudflare_ai,
-        resolve_api_token,
-    )
-except ModuleNotFoundError:  # Lambda package vendor
-    from shared.exceptions import ConfigurationError, DailySummaryLimitExceeded, ExternalServiceError
-    from shared.config import get_int_env as _get_int_env, get_float_env as _get_float_env
-    from shared.cloudflare import (
-        CloudflareIntegrationError,
-        call_cloudflare_ai,
-        resolve_api_token,
-    )
+from backend.shared.exceptions import ConfigurationError, DailySummaryLimitExceeded, ExternalServiceError
+from backend.shared.config import get_int_env as _get_int_env, get_float_env as _get_float_env
+from backend.shared.cloudflare import (
+    CloudflareIntegrationError,
+    call_cloudflare_ai,
+    resolve_api_token,
+)
 
 
 LOGGER = logging.getLogger(__name__)

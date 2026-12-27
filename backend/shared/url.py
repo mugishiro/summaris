@@ -1,9 +1,4 @@
-"""
-Utility helpers for URL normalisation shared across Lambdas.
-
-The logic matches the preprocessor requirements so that dispatcher and other
-services produce consistent identifiers for the same article URL.
-"""
+"""URL normalization shared by dispatch and article storage."""
 from __future__ import annotations
 
 import hashlib

@@ -3,7 +3,7 @@ from unittest.mock import Mock
 import pytest
 from botocore.exceptions import ClientError
 
-from backend.lambdas.shared.headlines import cached_translation, title_hash, translate_headline
+from backend.shared.headlines import cached_translation, title_hash, translate_headline
 
 
 @pytest.fixture

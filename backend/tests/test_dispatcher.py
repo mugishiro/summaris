@@ -179,6 +179,37 @@ def test_deferred_articles_survive_feed_rotation_and_failed_sends(news_db, monke
     assert not dispatcher.backlog.load_deferred(dispatcher.status_table, "bbc-world", 0)
 
 
+def test_source_limit_drains_older_deferred_articles_first(news_db, monkeypatch):
+    delivered = []
+    source = "times-of-india"
+    event = {"source": {"id": source}, "endpoint": {"url": "https://example.com/rss.xml"}}
+    entries = [{"link": f"https://example.com/{i}", "title": str(i)} for i in range(53)]
+
+    def send(payload):
+        delivered.append(payload["item"]["title"])
+        return {"message_id": "ok"}
+
+    monkeypatch.setattr(dispatcher, "_send_message", send)
+    monkeypatch.setattr(dispatcher, "_fetch_feed_entries", lambda *args: (entries, {}))
+    assert dispatcher.handle(event, None)["deferred"] == 33
+    entries[:] = [{"link": f"https://example.com/{i}", "title": str(i)} for i in range(52, 72)]
+    result = dispatcher.handle({**event, "max_new_items": 50}, None)
+    assert result["messages_enqueued"] == 50
+    assert result["deferred"] == 2
+    assert delivered == [str(i) for i in range(70)]
+    pending = dispatcher.backlog.load_deferred(dispatcher.status_table, source, 0)
+    assert [item["title"] for item in pending.values()] == ["70", "71"]
+    assert dispatcher.status_table.get_item(Key={
+        "pk": "SOURCE#" + source, "sk": "FEED#https://example.com/rss.xml"
+    })["Item"]["enqueued"] == 50
+
+
+@pytest.mark.parametrize("limit", [0, -1, 51, 1.5, True, "50", None])
+def test_limit_rejected_before_fetch(limit):
+    with pytest.raises(ValueError, match="max_new_items"):
+        dispatcher.handle({"source": {"id": "test"}, "max_new_items": limit}, None)
+
+
 def test_backlog_preserves_priority_across_pages_and_excludes_expired(news_db):
     backlog = dispatcher.backlog
     table = dispatcher.status_table
@@ -198,7 +229,7 @@ def test_old_feed_recorded_for_health_check(news_db, monkeypatch):
 
 
 def test_nhk_feed_shared_between_dispatcher_and_collector():
-    from backend.lambdas.collector import handler as collector
+    from backend.services import collector
     for resolve in [collector._resolve_feed_url, dispatcher._resolve_feed_url]:
         for host in ["www3.nhk.or.jp", "news.web.nhk"]:
             assert resolve(f"https://{host}/news/", None) == "https://news.web.nhk/n-data/conf/na/rss/cat0.xml"

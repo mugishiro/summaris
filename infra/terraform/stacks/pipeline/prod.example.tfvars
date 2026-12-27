@@ -63,6 +63,7 @@ scheduler_sources = [
     name                = "The Times of India"
     schedule_expression = "rate(6 hours)"
     endpoint            = { url = "https://timesofindia.indiatimes.com/rssfeedstopstories.cms" }
+    settings            = { max_new_items = 50 }
   },
   {
     id                  = "allafrica-latest"

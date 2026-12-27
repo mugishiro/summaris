@@ -1,7 +1,6 @@
 """Persist feed metadata and generation results independently."""
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -13,22 +12,13 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-try:
-    from backend.lambdas.shared.cloudflare import (
-        CloudflareIntegrationError,
-        call_cloudflare_ai,
-        resolve_api_token,
-    )
-    from backend.lambdas.shared.url import ensure_source_link
-    from backend.lambdas.shared.headlines import cached_translation, title_hash, translate_headline
-except ModuleNotFoundError:
-    from shared.cloudflare import (
-        CloudflareIntegrationError,
-        call_cloudflare_ai,
-        resolve_api_token,
-    )
-    from shared.url import ensure_source_link
-    from shared.headlines import cached_translation, title_hash, translate_headline
+from backend.shared.cloudflare import (
+    CloudflareIntegrationError,
+    call_cloudflare_ai,
+    resolve_api_token,
+)
+from backend.shared.url import ensure_source_link
+from backend.shared.headlines import cached_translation, title_hash, translate_headline
 
 
 LOGGER = logging.getLogger(__name__)
@@ -390,7 +380,7 @@ def archive_raw_body(payload: Dict[str, Any]) -> str | None:
     return key
 
 
-def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
+def store(event: Dict[str, Any]) -> Dict[str, Any]:
     LOGGER.info("Persisting summary for item id=%s", event["item"].get("id"))
     archive_key = None if event.get("metrics", {}).get("archive_hit") else archive_raw_body(event)
     put_summary(event)
@@ -400,9 +390,3 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         "raw_archive_key": archive_key,
         "input": {k: v for k, v in event.items() if k != "article_body"},
     }
-
-
-def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
-    if isinstance(event, str):
-        event = json.loads(event)
-    return handle(event, context)

@@ -1,33 +1,38 @@
-import zipfile
+import os
 from pathlib import Path
+import subprocess
+import sys
+import zipfile
 
 import pytest
 
-from backend.package_lambdas import DEPLOYABLE
-
-REQUIRED_SHARED_FILES = {
-    "monitor": {"handler.py"},
-    "dispatcher": {"shared/feeds.py", "shared/backlog.py"},
-    "queue_worker": {
-        "collector.py", "postprocess.py", "shared/feeds.py", "shared/exceptions.py",
-        "shared/detail.py", "shared/headlines.py", "shared/cloudflare.py",
-    },
-    "content_api": {"shared/detail.py", "shared/feeds.py"},
-    "summarizer": {"shared/cloudflare.py"},
-}
+from backend.package_lambdas import BACKEND, DEPLOYABLE, LAMBDAS
 
 
 def test_only_active_functions_are_packaged():
-    assert set(DEPLOYABLE) == set(REQUIRED_SHARED_FILES)
+    assert set(DEPLOYABLE) == {"monitor", "content_api", "dispatcher", "queue_worker", "summarizer"}
+    assert set(DEPLOYABLE) == {p.parent.name for p in LAMBDAS.glob("*/handler.py")}
 
 
-@pytest.mark.parametrize("package", sorted(REQUIRED_SHARED_FILES.keys()))
-def test_lambda_packages_include_shared_helpers(package: str) -> None:
-    zip_path = Path("dist") / f"{package}.zip"
-    assert zip_path.exists(), f"Missing Lambda package: {zip_path}. Run the packaging step before tests."
+@pytest.mark.parametrize("name", DEPLOYABLE)
+def test_lambda_package_is_self_contained(name, tmp_path):
+    # Run from an extracted archive without the checkout or installed packages.
+    with zipfile.ZipFile(BACKEND.parent / "dist" / f"{name}.zip") as archive:
+        assert archive.read("handler.py") == (LAMBDAS / name / "handler.py").read_bytes()
+        for directory in ("shared", "services"):
+            included = name == "queue_worker" or (directory == "shared" and name != "monitor")
+            for source in (BACKEND / directory).glob("*.py"):
+                member = f"backend/{directory}/{source.name}"
+                if included:
+                    assert archive.read(member) == source.read_bytes()
+                else:
+                    assert member not in archive.namelist()
+        archive.extractall(tmp_path)
 
-    with zipfile.ZipFile(zip_path) as archive:
-        contents = set(archive.namelist())
-
-    missing = REQUIRED_SHARED_FILES[package] - contents
-    assert not missing, f"{zip_path} is missing required files: {sorted(missing)}"
+    env = {**os.environ, "PYTHONPATH": "", "SUMMARIZER_LAMBDA_ARN": "test",
+           "AWS_EC2_METADATA_DISABLED": "true", "AWS_ACCESS_KEY_ID": "testing",
+           "AWS_SECRET_ACCESS_KEY": "testing", "AWS_DEFAULT_REGION": "ap-northeast-1"}
+    subprocess.run(
+        [sys.executable, "-S", "-c", "from handler import lambda_handler; assert callable(lambda_handler)"],
+        cwd=tmp_path, env=env, check=True, timeout=30,
+    )

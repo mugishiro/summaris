@@ -28,9 +28,20 @@ variable "sources" {
     settings = optional(object({
       threshold_seconds = optional(number)
       force_fetch       = optional(bool)
+      max_new_items     = optional(number)
     }))
   }))
   default = []
+
+  validation {
+    condition = alltrue([
+      for source in var.sources : try(source.settings.max_new_items, null) == null ? true : (
+        source.settings.max_new_items >= 1 && source.settings.max_new_items <= 50 &&
+        floor(source.settings.max_new_items) == source.settings.max_new_items
+      )
+    ])
+    error_message = "max_new_items must be an integer between 1 and 50."
+  }
 }
 
 variable "tags" {

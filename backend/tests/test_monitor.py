@@ -29,6 +29,26 @@ def test_checks_scan_all_pages_and_ignore_expired_pending():
     assert articles.scan.call_args.kwargs["ExclusiveStartKey"] == {"pk": "SOURCE#old"}
 
 
+@pytest.mark.parametrize("fetched, entries, expected", [
+    (NOW - 3600, 31, True),
+    (NOW - 86401, 31, False),
+    (NOW - 3600, 0, False),
+    (NOW - 14400, 31, False),
+])
+def test_monitor_separates_stale_download_from_an_old_checkpoint(fetched, entries, expected):
+    articles, status = Mock(), Mock()
+    articles.scan.return_value = {"Items": [{"pk": "SOURCE#example", "created_at": NOW - 300}]}
+    status.get_item.return_value = {"Item": {
+        "checked_at": NOW, "fetched_at": fetched, "entries": entries,
+        "latest_published_at": NOW - 26 * 3600, "enqueued": 0,
+    }}
+    report = monitor.check_pipeline(articles, status, {"example": URL}, 0, 0, NOW)
+    assert "stale_feed:example" in report["issues"]
+    assert report["feeds"]["example"]["stale_on_download"] is expected
+    assert report["feeds"]["example"]["entries"] == entries
+    json.dumps(report)
+
+
 def test_status_change_recovery_and_persistent_queue(news_db):
     from backend.lambdas.dispatcher import handler as dispatcher
     sns = Mock()
@@ -90,3 +110,26 @@ def test_dlq_inventory_is_bounded_and_never_deletes_or_redrives():
     assert inspect(sqs, "dlq", 2, NOW) == [("unknown", "", "manual_review")]
     assert [call[0] for call in sqs.mock_calls] == ["receive_message", "receive_message"]
     assert sqs.receive_message.call_args.kwargs["VisibilityTimeout"] == 60
+
+
+def test_dlq_storage_check_deduplicates_reads_and_preserves_message_counts():
+    from backend.tools.inspect_dlq import check_stored
+
+    db = Mock()
+    db.batch_get_item.side_effect = [
+        {"Responses": {"summary": [
+            {"pk": "SOURCE#feed", "sk": "ITEM#00", "expires_at": NOW + 1},
+            {"pk": "SOURCE#feed", "sk": "ITEM#01", "expires_at": NOW},
+        ]}},
+        {"Responses": {"summary": []}},
+    ]
+    rows = [("feed", f"{i:02}", "review") for i in range(101)]
+    rows += [rows[0], ("feed", "past", "expired"), ("unknown", "", "manual_review")]
+    result = check_stored(rows, db, "summary", NOW)
+    assert [len(c.kwargs["RequestItems"]["summary"]["Keys"]) for c in db.batch_get_item.call_args_list] == [100, 1]
+    assert result.count(("feed", "00", "stored")) == 2
+    assert result[1:101] == rows[1:101]
+    assert result[-2:] == rows[-2:]
+    db.batch_get_item.side_effect = [{"UnprocessedKeys": {"summary": {}}}]
+    with pytest.raises(RuntimeError, match="Incomplete article lookup"):
+        check_stored(rows, db, "summary", NOW)

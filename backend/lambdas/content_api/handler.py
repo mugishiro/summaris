@@ -23,14 +23,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-try:
-    from backend.lambdas.shared.feeds import NHK_FEED
-    from backend.lambdas.shared.url import ensure_source_link
-    from backend.lambdas.shared.detail import mark_failed
-except ModuleNotFoundError:
-    from shared.feeds import NHK_FEED
-    from shared.url import ensure_source_link
-    from shared.detail import mark_failed
+from backend.shared.feeds import NHK_FEED
+from backend.shared.url import ensure_source_link
+from backend.shared.detail import mark_failed
 
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)

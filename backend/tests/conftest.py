@@ -1,7 +1,7 @@
 """
 Test-wide configuration and shared fixtures.
 
-Ensures the repository root (and Lambda packages) are importable without
+Ensures the repository root is importable without
 duplicated sys.path tweaks inside each test module.
 """
 from __future__ import annotations
@@ -22,12 +22,8 @@ for key, value in {
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-LAMBDA_ROOT = REPO_ROOT / "backend" / "lambdas"
-
-for target in (REPO_ROOT, LAMBDA_ROOT):
-    target_str = str(target)
-    if target_str not in sys.path:
-        sys.path.insert(0, target_str)
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 
 import pytest
@@ -39,7 +35,7 @@ def news_db(monkeypatch):
     from moto import mock_aws
     from backend.lambdas.content_api import handler as api
     from backend.lambdas.dispatcher import handler as dispatcher
-    from backend.lambdas.postprocess import handler as postprocess
+    from backend.services import postprocess
 
     with mock_aws():
         db = boto3.resource("dynamodb", region_name="ap-northeast-1")

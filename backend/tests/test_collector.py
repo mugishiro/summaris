@@ -1,10 +1,9 @@
-import json
 from types import SimpleNamespace
 from urllib.error import HTTPError
 
 import pytest
 
-from backend.lambdas.collector import handler as collector  # noqa: E402
+from backend.services import collector  # noqa: E402
 
 
 def test_handle_fetches_and_normalizes_html(monkeypatch: pytest.MonkeyPatch):
@@ -27,7 +26,7 @@ def test_handle_fetches_and_normalizes_html(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(collector.time, "time", lambda: 1000.0)
 
     event = {"item": {"link": "https://example.com/news/1"}, "source": {"id": "example"}}
-    result = collector.handle(event, context=None)
+    result = collector.collect(event)
 
     assert "article_body" in result
     assert "This is the first paragraph." in result["article_body"]
@@ -46,7 +45,7 @@ def test_handle_truncates_large_payload(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(collector, "MAX_ARTICLE_BYTES", 100)
 
     event = {"item": {"link": "https://example.com/large"}, "source": {"id": "example"}}
-    result = collector.handle(event, context=None)
+    result = collector.collect(event)
 
     assert len(result["article_body"].encode("utf-8")) <= 100
 
@@ -62,7 +61,7 @@ def test_handle_raises_runtime_error_on_fetch_failure(monkeypatch: pytest.Monkey
     event = {"item": {"link": "https://example.com/error"}, "source": {"id": "example"}}
 
     with pytest.raises(RuntimeError) as excinfo:
-        collector.handle(event, context=None)
+        collector.collect(event)
 
     assert "Collector failed" in str(excinfo.value)
 
@@ -82,7 +81,7 @@ def test_handle_falls_back_to_feed(monkeypatch: pytest.MonkeyPatch):
         "source": {"id": "example"},
     }
 
-    result = collector.handle(event, context=None)
+    result = collector.collect(event)
 
     assert result["article_body"] == "RSS body"
     assert result["metrics"].get("fallback") == "rss"
@@ -94,24 +93,9 @@ def test_only_report_rss_if_its_text_was_selected(monkeypatch, excerpt, used):
     event = {"source": {"id": "bbc-world"}, "item": {
         "link": "https://example.com/a", "rss_excerpt": excerpt,
     }}
-    result = collector.handle(event, None)
+    result = collector.collect(event)
     assert result["article_body"] == (excerpt if used else "Short page text")
     assert (result["metrics"].get("fallback") == "rss") == used
-
-
-def test_lambda_handler_accepts_string_payload(monkeypatch: pytest.MonkeyPatch):
-    def fake_request(url, headers, **kwargs):
-        response = SimpleNamespace(headers=SimpleNamespace(get_content_charset=lambda default: "utf-8"))
-        return b"<p>Hello World</p>", response
-
-    monkeypatch.setattr(collector, "_request_with_retry", fake_request)
-    monkeypatch.setattr(collector, "_resolve_feed_url", lambda article_url, endpoint_url: None)
-    monkeypatch.setattr(collector.time, "time", lambda: 4000.0)
-
-    payload = json.dumps({"item": {"link": "https://example.com"}, "source": {"id": "foo"}})
-    result = collector.lambda_handler(payload, context=None)
-
-    assert result["item"]["link"] == "https://example.com"
 
 
 def test_no_second_feed_read_for_full_body_or_embedded_excerpt(monkeypatch):
@@ -119,19 +103,19 @@ def test_no_second_feed_read_for_full_body_or_embedded_excerpt(monkeypatch):
              "endpoint": {"url": "https://example.com/feed.xml"}, "request_context": {"reason": "ingest"}}
     monkeypatch.setattr(collector, "_fetch_feed_entry_text", lambda *a: pytest.fail("second feed read"))
     monkeypatch.setattr(collector, "fetch_body", lambda url: "<p>" + "A" * 400 + "</p>")
-    assert len(collector.handle(event, None)["article_body"]) == 400
+    assert len(collector.collect(event)["article_body"]) == 400
 
     def forbidden(url):
         raise HTTPError(url, 403, "forbidden", None, None)
     monkeypatch.setattr(collector, "fetch_body", forbidden)
     event["item"]["rss_excerpt"] = "<p>RSS article</p>"
-    assert collector.handle(event, None)["article_body"] == "RSS article"
+    assert collector.collect(event)["article_body"] == "RSS article"
     del event["item"]["rss_excerpt"]
     monkeypatch.setattr(collector, "_fetch_feed_entry_text", lambda *a: None)
-    assert "article_body" not in collector.handle(event, None)
+    assert "article_body" not in collector.collect(event)
     event["request_context"]["reason"] = "detail"
     with pytest.raises(RuntimeError):
-        collector.handle(event, None)
+        collector.collect(event)
 
 
 def test_nhk_uses_publisher_excerpt_without_site_navigation(monkeypatch):
@@ -139,9 +123,9 @@ def test_nhk_uses_publisher_excerpt_without_site_navigation(monkeypatch):
     event = {"source": {"id": "nhk-news"}, "request_context": {"reason": "ingest"},
              "item": {"link": "https://news.web.nhk/newsweb/na/sample", "title": "見出し",
                       "rss_excerpt": "<p>配信された抜粋です。次の文は途中で…</p>"}}
-    result = collector.handle(event, None)
+    result = collector.collect(event)
     assert result["article_body"] == "配信された抜粋です。"
     assert result["metrics"]["fallback"] == "rss"
     del event["item"]["rss_excerpt"]
     monkeypatch.setattr(collector, "_fetch_feed_entry_text", lambda *args: None)
-    assert collector.handle(event, None)["metrics"] == {"body_unavailable": "no_excerpt"}
+    assert collector.collect(event)["metrics"] == {"body_unavailable": "no_excerpt"}

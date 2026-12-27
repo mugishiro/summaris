@@ -40,15 +40,38 @@ def inspect(sqs, url, limit, now):
     return list(seen.values())
 
 
+def check_stored(rows, db, table, now):
+    """Mark only confirmed, unexpired articles as stored. Keep message counts intact."""
+    keys = sorted({(source, article) for source, article, status in rows if status == "review"})
+    stored = set()
+    for start in range(0, len(keys), 100):
+        request = [{"pk": "SOURCE#" + s, "sk": "ITEM#" + a} for s, a in keys[start:start + 100]]
+        response = db.batch_get_item(RequestItems={table: {
+            "Keys": request, "ConsistentRead": True, "ProjectionExpression": "pk,sk,expires_at",
+        }})
+        if response.get("UnprocessedKeys"):
+            raise RuntimeError("Incomplete article lookup. Repeat the inspection before taking action.")
+        for record in response["Responses"][table]:
+            if record.get("expires_at", 0) > now:
+                stored.add((record["pk"].removeprefix("SOURCE#"), record["sk"].removeprefix("ITEM#")))
+    return [(s, a, "stored" if status == "review" and (s, a) in stored else status)
+            for s, a, status in rows]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", default="prod-news")
     parser.add_argument("--region", default="ap-northeast-1")
     parser.add_argument("--limit", type=int, default=200)
+    parser.add_argument("--check-stored", action="store_true", help="Look up unexpired articles in DynamoDB")
     args = parser.parse_args()
     sqs = boto3.client("sqs", region_name=args.region)
     url = sqs.get_queue_url(QueueName=args.prefix + "-raw-queue-dlq")["QueueUrl"]
-    rows = inspect(sqs, url, args.limit, int(time.time()))
+    now = int(time.time())
+    rows = inspect(sqs, url, args.limit, now)
+    if args.check_stored:
+        db = boto3.resource("dynamodb", region_name=args.region)
+        rows = check_stored(rows, db, args.prefix + "-summary", now)
     print("messages", len(rows), "distinct articles", len({key for _, key, _ in rows if key}))
     for (source, status), count in sorted(Counter((s, t) for s, _, t in rows).items()):
         print(source, status, count)
