@@ -772,6 +772,10 @@ resource "aws_cloudwatch_metric_alarm" "api_gateway_5xx" {
 module "ingestion_scheduler" {
   count = length(var.scheduler_sources) > 0 ? 1 : 0
 
+  # A new rate schedule can fire as soon as it is created. The consumer
+  # must already know how to persist articles dispatched by the new feeds.
+  depends_on = [module.lambda_queue_worker]
+
   source            = "../../modules/eventbridge_scheduler"
   environment       = var.environment
   project_name      = var.project_name

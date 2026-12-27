@@ -45,6 +45,8 @@ deployment. This creates the index and enables writes while keeping the old
 list available. From the repository root, run the following commands. The
 second one adds only missing index keys, then checks all public IDs and their
 order against the table. Enable index reads and reapply Terraform once they match.
+Repeat the read-only check after deployment to catch articles written by
+in-flight jobs. New schedules wait for the queue worker update.
 New, empty tables can use the example settings from the start.
 
 ```bash
