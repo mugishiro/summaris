@@ -87,8 +87,12 @@ HTTP and XML failures are retried.
 SQS delivers one article per invocation of Queue Worker. The worker package
 includes collector and postprocess as local Python modules. It fetches article
 text, uses the feed excerpt when needed, archives available text in S3, translates
-the headline and saves article data in DynamoDB. A permanent HTTP 403, 404 or
-410 without an excerpt can still produce a linked headline. Transient failures
+the headline and saves article data in DynamoDB. When neither a body nor a
+usable excerpt is available, the worker keeps private metadata for deduplication.
+An image or a copy of the headline does not count as an excerpt. The dispatcher
+also checks the Times of India publisher's India, World and Most Recent feeds
+for matching URLs. A later excerpt can make a hidden article available after
+it is archived, preserving the original collection time and expiry. Transient failures
 are retried through SQS. Invalid messages fail and eventually reach the DLQ.
 Before fetching or translating, the worker conditionally claims the article
 in the source status table. The 255-second claim outlasts the worker timeout
@@ -109,14 +113,17 @@ The Content API scans the short-lived table for lists and uses GetItem for
 individual articles. Successful GET requests to `/api/clusters` are cached
 at CloudFront for up to 30 seconds, separated by the `limit` query parameter.
 Detail GETs and generation POSTs bypass this cache. The day filters group by
-collection date. The list labels publication time when available and falls
-back to a labelled collection time. The article view distinguishes both.
+collection date. All lists use descending collection time with article ID as
+the tie-breaker, including after summary generation. The list shows publication
+time when available and falls back to a labelled collection time. The article
+view distinguishes both.
 IDs contain the source ID and a final URL digest.
 The `bodySource` field identifies article text (`article`), a feed excerpt
 (`rss`), an unavailable body (`headline_only`) or uncertain legacy data
-(`unknown`). NHK uses the official RSS excerpt because its public HTML contains navigation
-and only a short preview. The UI labels excerpts and links headline-only entries directly
-to the publisher. The API skips generation for these entries.
+(`unknown`). NHK uses explicit article text when available and otherwise falls
+back to its official feed to avoid including page navigation. Headline-only
+records are excluded before applying the list limit and return 404 on detail
+requests. The API retains the source type for usable articles.
 
 A POST claims an attempt with a timestamp and a unique ID, then invokes Queue
 Worker asynchronously. The worker prefers the archived article, calls the

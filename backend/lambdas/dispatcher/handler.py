@@ -19,6 +19,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from backend.shared.url import ensure_source_link, normalize_url
 from backend.shared import backlog
+from backend.shared.article_text import excerpt_text
 from backend.shared.feeds import resolve_feed_url as _resolve_feed_url
 
 
@@ -31,6 +32,13 @@ SUMMARY_TABLE_NAME = os.getenv("SUMMARY_TABLE_NAME", "")
 STATUS_TABLE_NAME = os.getenv("SOURCE_STATUS_TABLE", "")
 DEFAULT_NEW_ITEMS = 20
 MAX_NEW_ITEMS = 50
+# These publisher feeds can provide descriptions omitted from Top Stories.
+# They never select additional stories for publication.
+TIMES_SECTION_FEEDS = (
+    "https://timesofindia.indiatimes.com/rssfeeds/-2128936835.cms",
+    "https://timesofindia.indiatimes.com/rssfeeds/296589292.cms",
+    "https://timesofindia.indiatimes.com/rssfeedmostrecent.cms",
+)
 
 sqs = boto3.client("sqs")
 dynamodb = boto3.resource("dynamodb")
@@ -98,17 +106,20 @@ def _parse_feed(data: bytes) -> List[Dict[str, str]]:
         moment = _published_at(published)
         if moment:
             entry["published_at"] = moment.isoformat()
-        excerpt = next((fields[k] for k in ("encoded", "content", "description", "summary") if k in fields), "")
-        if excerpt:
-            entry["rss_excerpt"] = excerpt[:8000]
+        for field in ("encoded", "content", "description", "summary"):
+            if field in fields:
+                excerpt = excerpt_text(fields[field], entry["title"], link)
+                if excerpt:
+                    entry["rss_excerpt"] = excerpt[:8000]
+                    break
         entries.append(entry)
     return entries
 
 
-def _fetch_feed_entries(feed_url: str, headers: Dict[str, str]):
+def _fetch_feed_entries(feed_url: str, headers: Dict[str, str], *, timeout: int = 10):
     request = urllib.request.Request(feed_url, headers={"User-Agent": FEED_USER_AGENT, **headers})
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return _parse_feed(response.read()), {
                 "etag": response.headers.get("ETag"),
                 "last_modified": response.headers.get("Last-Modified"),
@@ -137,20 +148,22 @@ def _build_item(source_id: str, entry: Dict[str, str]) -> Dict[str, Any]:
     }
 
 
-def _known_ids(source_id: str, items: list) -> set[str]:
+def _stored_articles(source_id: str, ids) -> dict:
     if not summary_table:
-        return set()
+        return {}
     # BatchGetItem accepts up to 100 keys. Never treat a read error as "new".
-    keys = [{"pk": f"SOURCE#{source_id}", "sk": f"ITEM#{item['id']}"} for item in items]
-    known = set()
+    keys = [{"pk": f"SOURCE#{source_id}", "sk": f"ITEM#{article_id}"} for article_id in ids]
+    known = {}
     for start in range(0, len(keys), 100):
         request = {SUMMARY_TABLE_NAME: {
-            "Keys": keys[start:start + 100], "ProjectionExpression": "sk", "ConsistentRead": True,
+            "Keys": keys[start:start + 100], "ConsistentRead": True,
+            "ProjectionExpression": "sk, #m.body_unavailable, expires_at, #link",
+            "ExpressionAttributeNames": {"#m": "metrics", "#link": "link"},
         }}
         response = dynamodb.batch_get_item(RequestItems=request)
         if response.get("UnprocessedKeys"):
             raise RuntimeError("Incomplete batch read; retry the feed")
-        known.update(row["sk"][5:] for row in response["Responses"][SUMMARY_TABLE_NAME])
+        known.update((row["sk"][5:], row) for row in response["Responses"][SUMMARY_TABLE_NAME])
     return known
 
 
@@ -168,8 +181,43 @@ def _add_entries(candidates, entries, source_id, feed_url, direct, now):
         item = _build_item(source_id, entry)
         if entry.get("rss_excerpt"):
             item["rss_excerpt"] = entry["rss_excerpt"]
-        candidates.setdefault(item["id"], item)
+        current = candidates.setdefault(item["id"], item)
+        if current["link"] == item["link"] and not current.get("rss_excerpt") and item.get("rss_excerpt"):
+            current["rss_excerpt"] = item["rss_excerpt"]
     return latest
+
+
+def _section_excerpts(now):
+    sections = {}
+    for url in TIMES_SECTION_FEEDS:
+        try:
+            entries, _ = _fetch_feed_entries(url, {}, timeout=4)
+            _add_entries(sections, [e for e in entries or [] if e.get("rss_excerpt")],
+                         "times-of-india", url, False, now)
+        except (OSError, ET.ParseError, ValueError):
+            LOGGER.warning("Optional section feed unavailable: %s", url, exc_info=True)
+    return sections
+
+
+def _select_articles(source_id, candidates, sections, now):
+    known = _stored_articles(source_id, candidates.keys() | sections.keys())
+    new = []
+    repairs = []
+    # Preserve pending-first order. Section-only entries can repair a stored
+    # article, but must never introduce a new article or resurrect an old one.
+    for key in dict.fromkeys([*candidates, *sections]):
+        item = candidates.get(key) or sections[key]
+        extra = sections.get(key)
+        if extra and extra["link"] == item["link"] and not item.get("rss_excerpt"):
+            item = {**item, "rss_excerpt": extra["rss_excerpt"]}
+        row = known.get(key)
+        if row is None:
+            if key in candidates and not item.get("recover_excerpt"):
+                new.append(item)
+        elif (row.get("metrics", {}).get("body_unavailable") and row.get("expires_at", 0) > now
+              and item.get("rss_excerpt") and row.get("link") == item["link"]):
+            repairs.append({**item, "recover_excerpt": True})
+    return new + repairs, set(known).intersection(candidates) - {item["id"] for item in repairs}
 
 
 def _feed_headers(previous, event, now):
@@ -211,8 +259,8 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     pending = backlog.load_deferred(status_table, source_id, now) if checkpoint else {}
     candidates = pending.copy()
     latest = _add_entries(candidates, entries, source_id, feed_url, direct, now)
-    known = _known_ids(source_id, list(candidates.values()))
-    new = [item for key, item in candidates.items() if key not in known]
+    sections = _section_excerpts(now) if source_id == "times-of-india" and checkpoint else {}
+    new, known = _select_articles(source_id, candidates, sections, now)
     result.update(feed_url=feed_url, duplicates_skipped=len(known))
     selected, overflow = new[:limit], new[limit:]
     if checkpoint:

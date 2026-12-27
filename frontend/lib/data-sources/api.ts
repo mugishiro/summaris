@@ -136,7 +136,8 @@ export async function fetchClustersViaApi(
   const payload = parsed.data;
   const clusters = Array.isArray(payload) ? payload : payload.clusters ?? [];
 
-  return clusters.map(mapSchemaCluster);
+  // A cached response from an older API can still contain headline-only items.
+  return clusters.filter((item) => item.bodySource !== 'headline_only').map(mapSchemaCluster);
 }
 
 export async function fetchClusterDetailViaApi(

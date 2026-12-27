@@ -119,7 +119,7 @@ def test_no_second_feed_read_for_full_body_or_embedded_excerpt(monkeypatch):
 
 
 def test_nhk_uses_publisher_excerpt_without_site_navigation(monkeypatch):
-    monkeypatch.setattr(collector, "fetch_body", lambda url: pytest.fail("No page chrome"))
+    monkeypatch.setattr(collector, "fetch_body", lambda url: '<nav>Menu</nav><main><p>Other headlines</p></main>')
     event = {"source": {"id": "nhk-news"}, "request_context": {"reason": "ingest"},
              "item": {"link": "https://news.web.nhk/newsweb/na/sample", "title": "見出し",
                       "rss_excerpt": "<p>配信された抜粋です。次の文は途中で…</p>"}}
@@ -129,3 +129,30 @@ def test_nhk_uses_publisher_excerpt_without_site_navigation(monkeypatch):
     del event["item"]["rss_excerpt"]
     monkeypatch.setattr(collector, "_fetch_feed_entry_text", lambda *args: None)
     assert collector.collect(event)["metrics"] == {"body_unavailable": "no_excerpt"}
+
+
+@pytest.mark.parametrize("html", [
+    '<script type="application/ld+json">{"@type":"NewsArticle","description":"preview"}</script>'
+    '<script type="application/ld+json">{"@graph":[{"@type":"NewsArticle","articleBody":"FULL"}]}</script>',
+    '<nav>Menu</nav><article><p>FULL</p></article><aside>Other headlines</aside>',
+])
+def test_prefers_available_body_to_excerpt_and_site_metadata(monkeypatch, html):
+    text = "公開された記事本文です。" * 30
+    monkeypatch.setattr(collector, "fetch_body", lambda url: html.replace("FULL", text))
+    result = collector.collect({"source": {"id": "nhk-news"}, "request_context": {"reason": "ingest"},
+                                "item": {"link": "https://news.web.nhk/a", "rss_excerpt": "抜粋"}})
+    assert result["article_body"] == text
+    assert "fallback" not in result["metrics"]
+
+
+@pytest.mark.parametrize("excerpt", ["<img src='picture.jpg'>", "<p>Only a title</p>"])
+def test_images_and_copies_of_headline_are_not_article_text(monkeypatch, excerpt):
+    def denied(url):
+        raise HTTPError(url, 403, "Forbidden", None, None)
+
+    monkeypatch.setattr(collector, "fetch_body", denied)
+    result = collector.collect({"source": {"id": "example"}, "request_context": {"reason": "ingest"},
+                                "item": {"link": "https://example.com/a", "title": "Only a title",
+                                         "rss_excerpt": excerpt}})
+    assert result["metrics"]["body_unavailable"] == 403
+    assert "article_body" not in result

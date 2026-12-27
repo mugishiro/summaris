@@ -10,10 +10,11 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 from html import unescape
-from html.parser import HTMLParser
 from typing import Any, Dict
 
+from backend.shared.article_text import excerpt_text, html_to_text
 from backend.shared.feeds import resolve_feed_url as _resolve_feed_url
+from backend.shared.url import normalize_url
 
 
 LOGGER = logging.getLogger(__name__)
@@ -28,91 +29,6 @@ ARTICLE_TYPES = {"Article", "NewsArticle", "ReportageNewsArticle", "AnalysisNews
 BBC_TEXT_BLOCK_RE = re.compile(r'<div[^>]+data-component=["\']text-block["\'][^>]*>(.*?)</div>', re.IGNORECASE | re.DOTALL)
 
 
-class _HTMLTextExtractor(HTMLParser):
-    """
-    フィード内の HTML をプレーンテキストへ変換する簡易パーサ。
-    script/style など本文に無関係なタグはスキップし、取得したテキスト
-    から過剰な空白を圧縮する。
-    """
-
-    _SKIP_TAGS = {"script", "style", "noscript"}
-    _BLOCK_TAGS = {
-        "p",
-        "div",
-        "section",
-        "article",
-        "header",
-        "footer",
-        "main",
-        "aside",
-        "li",
-        "ul",
-        "ol",
-        "br",
-        "hr",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-    }
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._parts: list[str] = []
-        self._skip_depth = 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in self._SKIP_TAGS:
-            self._skip_depth += 1
-        elif tag in self._BLOCK_TAGS and self._parts:
-            self._parts.append("\n")
-
-    def handle_endtag(self, tag):
-        if tag in self._SKIP_TAGS and self._skip_depth:
-            self._skip_depth -= 1
-        elif tag in self._BLOCK_TAGS and self._parts:
-            self._parts.append("\n")
-
-    def handle_data(self, data):
-        if self._skip_depth:
-            return
-        text = data.strip()
-        if text:
-            self._parts.append(unescape(text))
-
-    def get_text(self) -> str:
-        return " ".join(self._parts)
-
-
-def _html_to_text(payload: str) -> str:
-    """
-    HTML をプレーンテキストへ変換する。解析に失敗した場合は元の
-    ペイロードを返す。
-    """
-    if "<" not in payload or ">" not in payload:
-        return payload
-
-    parser = _HTMLTextExtractor()
-    try:
-        parser.feed(payload)
-    except Exception:  # pylint: disable=broad-except
-        LOGGER.warning("HTML parsing failed, returning raw payload")
-        return payload
-
-    text = parser.get_text()
-    if not text:
-        return payload
-
-    # 空白を整理して読みやすくする。
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"[ \f\r\v]+", " ", text)
-    text = re.sub(r"[ \t]*\n[ \t]*", "\n", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
-
-
 def _coerce_text(value: Any) -> str | None:
     if isinstance(value, str):
         cleaned = value.strip()
@@ -124,10 +40,10 @@ def _coerce_text(value: Any) -> str | None:
     return None
 
 
-def _extract_body_from_obj(obj: Any) -> str | None:
+def _extract_body_from_obj(obj: Any, fields: tuple[str, ...]) -> str | None:
     if isinstance(obj, list):
         for item in obj:
-            text = _extract_body_from_obj(item)
+            text = _extract_body_from_obj(item, fields)
             if text:
                 return text
         return None
@@ -135,16 +51,18 @@ def _extract_body_from_obj(obj: Any) -> str | None:
     if not isinstance(obj, dict):
         return None
 
-    candidates = ("articleBody", "text", "body", "description")
-    for key in candidates:
-        if key in obj:
-            text = _coerce_text(obj[key])
+    kinds = obj.get("@type", [])
+    kinds = [kinds] if isinstance(kinds, str) else kinds
+    article = isinstance(kinds, list) and any(str(k) in ARTICLE_TYPES or str(k).endswith("Article") for k in kinds)
+    if article or not kinds:
+        for key in fields:
+            text = _coerce_text(obj.get(key))
             if text:
                 return text
 
-    for nested_key in ("mainEntityOfPage", "articleSection", "hasPart", "isPartOf", "@graph"):
+    for nested_key in ("mainEntity", "@graph", "hasPart"):
         if nested_key in obj:
-            text = _extract_body_from_obj(obj[nested_key])
+            text = _extract_body_from_obj(obj[nested_key], fields)
             if text:
                 return text
 
@@ -175,32 +93,22 @@ def _load_ldjson_objects(payload: str) -> list[Any]:
         return items
 
 
-def _extract_structured_article(html: str) -> str | None:
-    for match in LD_JSON_RE.finditer(html):
-        raw_json = unescape(match.group(1))
-        for obj in _load_ldjson_objects(raw_json):
-            if isinstance(obj, dict):
-                types = obj.get("@type")
-                if types:
-                    if isinstance(types, str):
-                        type_list = [types]
-                    elif isinstance(types, list):
-                        type_list = [str(t) for t in types]
-                    else:
-                        type_list = []
-                else:
-                    type_list = []
-                if type_list and not any(t in ARTICLE_TYPES or str(t).lower().endswith("article") for t in type_list):
-                    # 可能性の低いタイプはスキップして次を確認
-                    text = _extract_body_from_obj(obj)
-                else:
-                    text = _extract_body_from_obj(obj)
-            else:
-                text = _extract_body_from_obj(obj)
-
-            if text:
-                return text
-    return None
+def _extract_structured_article(html: str, *, body_only: bool = False) -> str | None:
+    # A publisher can put site metadata or a short description before the
+    # NewsArticle in a different script. Prefer the explicit body globally.
+    objects = [
+        obj for match in LD_JSON_RE.finditer(html)
+        for obj in _load_ldjson_objects(unescape(match.group(1)))
+    ]
+    body = _extract_body_from_obj(objects, ("articleBody",))
+    if body:
+        return body
+    article = re.search(r"<article\b[^>]*>(.*?)</article>", html, re.IGNORECASE | re.DOTALL)
+    if article and re.search(r"<p\b", article.group(1), re.IGNORECASE):
+        return article.group(1)
+    if body_only:
+        return None
+    return _extract_body_from_obj(objects, ("text", "body", "description"))
 
 
 def _extract_bbc_article(html: str) -> str | None:
@@ -208,7 +116,7 @@ def _extract_bbc_article(html: str) -> str | None:
     if not blocks:
         return None
 
-    paragraphs = [_html_to_text(block) for block in blocks]
+    paragraphs = [html_to_text(block) for block in blocks]
     paragraphs = [p for p in paragraphs if p]
     if not paragraphs:
         return None
@@ -235,12 +143,13 @@ def _extract_article_text(url: str, html: str) -> str | None:
         article = _extract_bbc_article(html)
         if article:
             return article
-    structured = _extract_structured_article(html)
-    if structured:
-        normalised = _html_to_text(structured)
-        if len(normalised) >= 200:
-            return normalised
-    return None
+    # NHK's preview page includes navigation and unrelated headlines. Only
+    # accept an explicit article body from that page, otherwise use its feed.
+    nhk = urlparse(url).hostname == "news.web.nhk"
+    structured = _extract_structured_article(html, body_only=nhk)
+    if structured or nhk:
+        return html_to_text(structured) if structured else None
+    return html_to_text(html)
 
 
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
@@ -290,15 +199,6 @@ def fetch_body(url: str) -> str:
     return body.decode(charset, errors="replace")
 
 
-def _normalise_url(url: str | None) -> str:
-    if not url:
-        return ""
-    parsed = urlparse(url)
-    netloc = parsed.netloc.lower().lstrip("www.")
-    path = parsed.path.rstrip("/")
-    return f"{netloc}{path}"
-
-
 def _fetch_feed_entry_text(feed_url: str | None, target_link: str) -> str | None:
     if not feed_url:
         return None
@@ -318,8 +218,7 @@ def _fetch_feed_entry_text(feed_url: str | None, target_link: str) -> str | None
         LOGGER.warning("Failed to parse RSS feed %s: %s", feed_url, exc)
         return None
 
-    target_norm = _normalise_url(target_link)
-    target_path = urlparse(target_link).path.rstrip("/") if target_link else ""
+    target_norm = normalize_url(target_link)[0]
     content_ns = "{http://purl.org/rss/1.0/modules/content/}"
     atom_ns = "{http://www.w3.org/2005/Atom}"
     def _child_text(elem, local_name: str) -> str | None:
@@ -381,24 +280,10 @@ def _fetch_feed_entry_text(feed_url: str | None, target_link: str) -> str | None
 
     for item in _iter_items():
         candidate_link = _item_link(item)
-        if candidate_link:
-            candidate_norm = _normalise_url(candidate_link)
-            candidate_path = urlparse(candidate_link).path.rstrip("/")
-            if candidate_norm and candidate_norm == target_norm:
-                content = _item_content(item)
-                if content:
-                    LOGGER.info("Using RSS content fallback for %s", target_link)
-                    return _html_to_text(content)
-            if target_path and candidate_path and candidate_path == target_path:
-                content = _item_content(item)
-                if content:
-                    LOGGER.info("Using RSS content fallback for %s", target_link)
-                    return _html_to_text(content)
-        if candidate_link and target_link and target_link in candidate_link:
+        if candidate_link and normalize_url(candidate_link)[0] == target_norm:
             content = _item_content(item)
             if content:
-                LOGGER.info("Using partial RSS fallback for %s", target_link)
-                return _html_to_text(content)
+                return html_to_text(content)
 
     LOGGER.warning("No matching RSS entry found for link=%s feed=%s", target_link, feed_url)
     return None
@@ -414,49 +299,27 @@ def collect(event: Dict[str, Any]) -> Dict[str, Any]:
     raw_feed = event.get("endpoint", {}).get("url")
     feed_url = _resolve_feed_url(url, raw_feed)
 
-    # The public NHK page contains navigation and a short preview. The
-    # publisher's RSS description isolates the actual news from page chrome.
-    feed_only = urlparse(url).hostname == "news.web.nhk"
-    body = ""
     primary_error = None
-    if not feed_only:
-        LOGGER.info("Fetching article url=%s", url)
-        try:
-            body = fetch_body(url)
-        except Exception as exc:  # pylint: disable=broad-except
-            LOGGER.warning("Primary fetch failed for %s: %s", url, exc)
-            primary_error = exc
+    normalized_body = None
+    LOGGER.info("Fetching article url=%s", url)
+    try:
+        body = fetch_body(url)
+    except Exception as exc:  # Keep the original failure when no excerpt is available.
+        LOGGER.warning("Primary fetch failed for %s: %s", url, exc)
+        primary_error = exc
+    else:
+        normalized_body = _extract_article_text(url, body)
+        if normalized_body and normalized_body.strip() == (item.get("title") or "").strip():
+            normalized_body = None
 
     duration = time.time() - start
-    LOGGER.info("Fetch attempt completed in %.2fs", duration)
-
-    normalized_body = None
-    if body:
-        extracted_body = _extract_article_text(url, body)
-        if extracted_body:
-            normalized_body = extracted_body
-        else:
-            structured_body = _extract_structured_article(body)
-            if structured_body:
-                normalized_body = _html_to_text(structured_body)
-                fallback_body = _html_to_text(body)
-                if len(normalized_body) < 200 <= len(fallback_body):
-                    normalized_body = fallback_body
-            else:
-                normalized_body = _html_to_text(body)
-
+    excerpt = item.pop("rss_excerpt", None)
     feed_entry_body = None
     if not normalized_body or len(normalized_body) < 200:
-        excerpt = item.pop("rss_excerpt", None)
+        if not excerpt and feed_url:
+            excerpt = _fetch_feed_entry_text(feed_url, url)
         if excerpt:
-            feed_entry_body = _html_to_text(excerpt).strip()
-        elif feed_url:
-            feed_entry_body = _fetch_feed_entry_text(feed_url, url)
-    else:
-        item.pop("rss_excerpt", None)
-    if feed_only and feed_entry_body and feed_entry_body.endswith(("…", "...")) and "。" in feed_entry_body:
-        # Drop the fragment where the publisher cut off the preview.
-        feed_entry_body = feed_entry_body.rsplit("。", 1)[0] + "。"
+            feed_entry_body = excerpt_text(excerpt, item.get("title") or "", url)
     used_rss = False
     if feed_entry_body:
         if not normalized_body:
@@ -469,12 +332,11 @@ def collect(event: Dict[str, Any]) -> Dict[str, Any]:
             used_rss = True
 
     if not normalized_body:
-        # Keep a linked headline when the publisher denies access. Do not
-        # synthesize article text or retry a permanent denial ten times.
+        # Keep a private record to deduplicate and accept a future excerpt.
         denied = isinstance(primary_error, urllib.error.HTTPError) and primary_error.code in {403, 404, 410}
-        if ((feed_only or denied) and (event.get("request_context") or {}).get("reason") == "ingest"
+        if ((primary_error is None or denied) and (event.get("request_context") or {}).get("reason") == "ingest"
                 and item.get("title")):
-            reason = "no_excerpt" if feed_only else primary_error.code
+            reason = primary_error.code if denied else "no_excerpt"
             LOGGER.warning("Headline only item=%s reason=%s", item.get("id"), reason)
             return {"source": event["source"], "item": item, "request_context": event["request_context"],
                     "metrics": {"body_unavailable": reason}}

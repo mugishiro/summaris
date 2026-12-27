@@ -13,7 +13,7 @@ export function ArticleTimes({
   return (
     <span className="inline-flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
       {published ? (
-        <time dateTime={published}>公開 {formatDisplayDate(published)}</time>
+        <time dateTime={published}>{!compact && '公開 '}{formatDisplayDate(published)}</time>
       ) : (
         !compact && <span>公開日時不明</span>
       )}

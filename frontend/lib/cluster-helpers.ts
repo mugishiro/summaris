@@ -41,37 +41,13 @@ export function toTimestamp(value?: string): number {
 }
 
 export function getRegistrationTimestamp(cluster: ClusterSummary): number {
-  const createdAt = toTimestamp(cluster.createdAt);
-  if (createdAt > 0) {
-    return createdAt;
-  }
-  const requestedAt = toTimestamp(cluster.detailRequestedAt);
-  if (requestedAt > 0) {
-    return requestedAt;
-  }
-  const publishedAt = toTimestamp(cluster.publishedAt);
-  if (publishedAt > 0) {
-    return publishedAt;
-  }
-  return toTimestamp(cluster.updatedAt);
+  return toTimestamp(cluster.createdAt) || toTimestamp(cluster.publishedAt);
 }
 
-export function detailStatusPriority(
-  status: ClusterSummary['detailStatus'] | undefined
-): number {
-  switch (status) {
-    case 'ready':
-      return 4;
-    case 'stale':
-      return 3;
-    case 'failed':
-      return 2;
-    case 'pending':
-      return 1;
-    case 'partial':
-    default:
-      return 0;
-  }
+// Several items can arrive in one second. Keep their order stable on reload.
+export function compareByAcquisition(a: ClusterSummary, b: ClusterSummary): number {
+  const delta = getRegistrationTimestamp(b) - getRegistrationTimestamp(a);
+  return delta || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
 function groupClustersBySourceInternal(clusters: ClusterSummary[]): SourceGroup[] {

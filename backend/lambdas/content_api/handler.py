@@ -270,6 +270,9 @@ def _marshall_item(raw_item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     expires = _maybe_epoch_seconds(raw_item.get("expires_at"))
     if expires is not None and expires <= time.time():
         return None
+    body_source = _body_source(raw_item)
+    if body_source == "headline_only":
+        return None
     source_id = _normalise_id(raw_item.get("pk"), "SOURCE#")
     item_id = _normalise_id(raw_item.get("sk"), "ITEM#")
     if not source_id or not item_id:
@@ -334,7 +337,7 @@ def _marshall_item(raw_item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "headline": raw_item.get("title") or "(タイトル不明)",
         "summaryLong": resolved_summary_long,
         "headlineJa": headline_translated or None,
-        "bodySource": _body_source(raw_item),
+        "bodySource": body_source,
         "createdAt": created_at_iso,
         "updatedAt": updated_at_iso,
         "publishedAt": _clean_optional_str(raw_item.get("published_at")),
@@ -385,7 +388,10 @@ def _scan_clusters(limit: int) -> List[Dict[str, Any]]:
         if not last_evaluated_key:
             break
 
-    items.sort(key=lambda item: item["updatedAt"], reverse=True)
+    # Summary requests change updatedAt. Break ties between simultaneous
+    # arrivals using the same immutable ID order as the frontend.
+    items.sort(key=lambda item: item["id"])
+    items.sort(key=lambda item: item["createdAt"], reverse=True)
     return items[:limit] if limit > 0 else items
 
 
@@ -542,9 +548,6 @@ def _handle_detail_request(cluster_id: str) -> Dict[str, Any]:
         return _response(200 if status == "ready" else 202, {
             "status": status, "detailStatus": status, "cluster": cluster,
         })
-
-    if cluster["bodySource"] == "headline_only":
-        return _response(200, {"status": "headline_only", "detailStatus": status, "cluster": cluster})
 
     if status == "failed":
         failed_at = _maybe_epoch_seconds(record.get("detail_failed_at")) or 0

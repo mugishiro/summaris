@@ -8,10 +8,9 @@ type Props = {
   sources: ClusterSummary['sources'];
   heading?: string;
   primaryHeadline?: string;
-  linkLabel?: string;
 };
 
-export function SourceCredits({ sources, heading = '出典', primaryHeadline, linkLabel }: Props) {
+export function SourceCredits({ sources, heading = '出典', primaryHeadline }: Props) {
   const headingId = useId();
 
   if (!sources.length) {
@@ -47,7 +46,7 @@ export function SourceCredits({ sources, heading = '出典', primaryHeadline, li
                   rel="noreferrer"
                   className="mt-1 block max-w-full truncate text-sky-600 underline-offset-2 hover:underline dark:text-sky-300"
                 >
-                  {linkLabel ?? displayLabel}
+                  {displayLabel}
                 </a>
               ) : (
                 <span className="mt-1 block text-slate-500 dark:text-slate-500">URL 未設定</span>

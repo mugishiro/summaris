@@ -9,6 +9,7 @@ import { SourceCredits } from './source-credits';
 import { DetailStatusBadge } from './detail-status-badge';
 
 export function ClusterCard({ cluster }: { cluster: ClusterSummary }) {
+  if (cluster.bodySource === 'headline_only') return null;
   const summary = cluster.summaryLong?.trim();
   return (
     <article className="flex flex-col gap-4 py-5">
@@ -18,17 +19,13 @@ export function ClusterCard({ cluster }: { cluster: ClusterSummary }) {
       >
         {deriveDisplayTitle(cluster)}
       </Link>
-      <DetailStatusBadge status={cluster.detailStatus} bodySource={cluster.bodySource} className="self-start" />
-      {cluster.bodySource === 'rss' && <p className="text-xs">要約には配信元のRSSの抜粋を使用します。</p>}
-      {(summary || cluster.bodySource !== 'headline_only') && (
-        <p className="break-words text-sm leading-relaxed text-slate-700 dark:text-slate-300">
-          {summary || '要約はまだ生成されていません。'}
-        </p>
-      )}
+      <DetailStatusBadge status={cluster.detailStatus} className="self-start" />
+      <p className="break-words text-sm leading-relaxed text-slate-700 dark:text-slate-300">
+        {summary || '要約はまだ生成されていません。'}
+      </p>
       <div className="flex flex-col gap-2 text-sm text-slate-600 dark:text-slate-400">
         <ArticleTimes cluster={cluster} />
-        <SourceCredits sources={cluster.sources} primaryHeadline={cluster.headline}
-          linkLabel={cluster.bodySource === 'headline_only' ? '元記事を読む' : undefined} />
+        <SourceCredits sources={cluster.sources} primaryHeadline={cluster.headline} />
       </div>
     </article>
   );

@@ -202,14 +202,37 @@ def test_detail_keeps_original_article_expiry(news_db, pipeline, monkeypatch):
 def test_body_source_in_list_and_detail(news_db, pipeline, metrics, source):
     news_db.update_item(Key=KEY, UpdateExpression="SET #m = :m",
                         ExpressionAttributeNames={"#m": "metrics"}, ExpressionAttributeValues={":m": metrics})
-    assert api._scan_clusters(0)[0]["bodySource"] == source
-    assert http("GET")[1]["bodySource"] == source
     if source == "headline_only":
-        assert http()[0] == 200
-        assert http("GET")[1]["detailStatus"] == "partial"
+        assert api._scan_clusters(0) == []
+        assert http()[0] == http("GET")[0] == 404
         pipeline.invoke.assert_not_called()
     else:
+        assert api._scan_clusters(0)[0]["bodySource"] == source
+        assert http("GET")[1]["bodySource"] == source
         assert http()[0] == 202
+
+
+def test_summary_never_reorders_list_even_with_ties_and_limit(news_db, pipeline):
+    start = int(time.time()) - 50
+    news_db.update_item(Key=KEY, UpdateExpression="SET created_at = :t, updated_at = :t",
+                        ExpressionAttributeValues={":t": start})
+    for suffix, offset in [("b", 1), ("c", 1), ("d", 2)]:
+        news_db.put_item(Item={
+            "pk": KEY["pk"], "sk": "ITEM#" + SOURCE + "-" + suffix * 32,
+            "created_at": start + offset, "updated_at": start + offset,
+            "metrics": {"body_unavailable": 403} if suffix == "d" else {"fetch_seconds": 1},
+        })
+
+    def check_order():
+        assert [x["id"][-1] for x in api._scan_clusters(0)] == ["b", "c", "a"]
+        assert api._scan_clusters(1)[0]["id"].endswith("b")
+
+    check_order()
+    assert http()[0] == 202
+    check_order()
+    worker.handle(json.loads(pipeline.invoke.call_args.kwargs["Payload"]), None)
+    assert http("GET")[1]["detailStatus"] == "ready"
+    check_order()
 
 
 def test_truncated_model_output_fails_without_caching(news_db, pipeline):
@@ -249,3 +272,40 @@ def test_shared_cache_only_for_successful_listing(news_db, pipeline):
     for method, path in [("GET", f"/clusters/{ID}"), ("GET", "/clusters/unknown"),
                          ("POST", f"/clusters/{ID}/summaries"), ("GET", f"/clusters/{ID}/summaries")]:
         assert request(method, path)["headers"]["Cache-Control"] == "no-store"
+
+
+def test_later_excerpt_restores_visibility_without_moving_article_or_fetching_again(news_db, pipeline, monkeypatch):
+    payload = json.loads(feed_event()["Records"][0]["body"])
+    payload["item"].update(rss_excerpt="<p>Publisher text.</p>", recover_excerpt=True)
+    item = news_db.get_item(Key=KEY)["Item"]
+    item.update(metrics={"body_unavailable": 403}, expires_at=int(time.time()) + 600)
+    news_db.put_item(Item=item)
+    assert http("GET")[0] == 404
+    monkeypatch.setattr(worker, "_claim_ingestion", lambda k: True)
+    monkeypatch.setattr(worker.collector, "fetch_body", Mock(side_effect=AssertionError("do not retry a denial")))
+    monkeypatch.setattr(store, "RAW_BUCKET", "archive")
+    monkeypatch.setattr(store, "s3_client", Mock())
+    assert worker.handle(payload, None)["status"] == "recovered"
+    assert store.s3_client.put_object.call_args.kwargs["Body"] == b"Publisher text."
+    assert http("GET")[1]["bodySource"] == "rss"
+    restored = news_db.get_item(Key=KEY)["Item"]
+    for field in ("title", "created_at", "updated_at", "expires_at", "published_at"):
+        assert restored[field] == item[field]
+    assert worker.handle(payload, None)["status"] == "superseded"
+    store.s3_client.put_object.assert_called_once()
+    news_db.delete_item(Key=KEY)
+    assert worker.handle(payload, None)["status"] == "superseded"
+    assert "Item" not in news_db.get_item(Key=KEY)
+
+
+def test_failed_excerpt_archive_keeps_hidden_row_private(news_db, pipeline, monkeypatch):
+    item = news_db.get_item(Key=KEY)["Item"]
+    item.update(metrics={"body_unavailable": 403}, expires_at=int(time.time()) + 600)
+    news_db.put_item(Item=item)
+    payload = json.loads(feed_event()["Records"][0]["body"])
+    payload["item"].update(rss_excerpt="A new excerpt", recover_excerpt=True)
+    monkeypatch.setattr(worker, "_claim_ingestion", lambda k: True)
+    monkeypatch.setattr(store, "archive_raw_body", lambda event: None)
+    with pytest.raises(RuntimeError, match="without an archive"):
+        worker.handle(payload, None)
+    assert http("GET")[0] == 404

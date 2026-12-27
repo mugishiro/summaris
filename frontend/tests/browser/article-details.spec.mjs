@@ -19,13 +19,13 @@ const article = {
 test.use({ timezoneId: 'Asia/Tokyo', viewport: { width: 375, height: 740 } });
 
 // Run the deployed static export with every API request intercepted locally.
-async function openArticle(page, changes, onDetail) {
-  const item = { ...article, ...changes };
+async function openList(page, items, onDetail) {
+  const item = items[0];
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
     if (url.origin !== site) return route.abort();
     if (url.pathname === '/api/clusters') {
-      return route.fulfill({ json: { clusters: [item] } });
+      return route.fulfill({ json: { clusters: items } });
     }
     if (url.pathname === '/api/cluster/' + item.id + '/detail') {
       return onDetail(route, item);
@@ -36,6 +36,10 @@ async function openArticle(page, changes, onDetail) {
     return route.fulfill({ status: 404 });
   });
   await page.goto(site);
+}
+
+async function openArticle(page, changes, onDetail) {
+  await openList(page, [{ ...article, ...changes }], onDetail);
   await page.getByText(title, { exact: true }).click();
   return page.locator('article');
 }
@@ -72,18 +76,40 @@ test('polling timeout after reload keeps the title and allows retry', async ({ p
   await expect(dialog.getByText('生成済みの要約です。')).toBeVisible();
 });
 
-test('headline-only articles link to the publisher without a generation request', async ({ page }) => {
-  let requests = 0;
-  const dialog = await openArticle(page, { bodySource: 'headline_only' }, (route) => {
-    requests++;
-    return route.abort();
+test('hide headline-only entries and keep collection order after generation and reload', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-01-04T04:00:00Z'));
+  const older = { ...article, createdAt: '2026-01-04T00:00:00Z', updatedAt: '2026-01-04T00:00:00Z' };
+  const newer = { ...older, headlineJa: '新着記事', id: 'b', createdAt: '2026-01-04T02:00:00Z' };
+  const sameTime = { ...older, headlineJa: '同時取得', id: 'a' };
+  const yesterday = { ...older, headlineJa: '前日の記事', id: 'c', createdAt: '2026-01-03T05:00:00Z' };
+  const hidden = { ...newer, id: 'd', headlineJa: '非表示の記事', bodySource: 'headline_only' };
+  await openList(page, [older, hidden, yesterday, sameTime, newer], (route) => {
+    Object.assign(older, {
+      detailStatus: 'ready', summaryLong: 'テスト用の要約です。',
+      detailRequestedAt: '2026-01-04T03:00:00Z', updatedAt: '2026-01-04T03:00:10Z',
+    });
+    return route.fulfill({ json: { cluster: older } });
   });
-  await expect(dialog.getByRole('link', { name: '元記事を読む' })).toHaveAttribute('href', original);
-  await expect(dialog.getByRole('button', { name: /要約を生成|再試行/ })).toHaveCount(0);
-  expect(requests).toBe(0);
+  const titles = page.locator('li button .font-semibold');
+  const expected = ['新着記事', '同時取得', title];
+  await expect(page.getByRole('button', { name: '今日', exact: true })).toBeVisible();
+  await expect(titles).toHaveText(expected);
+  await page.getByText(title, { exact: true }).click();
+  await page.getByRole('button', { name: '要約を生成' }).click();
+  await expect(page.getByText('テスト用の要約です。')).toBeVisible();
+  await page.getByRole('button', { name: '閉じる' }).click();
+  await expect(titles).toHaveText(expected);
+  await page.reload();
+  await expect(page.getByText('要約済み')).toBeVisible();
+  await expect(titles).toHaveText(expected);
+  await page.getByRole('button', { name: '昨日', exact: true }).click();
+  await expect(titles).toHaveText(['前日の記事']);
+  await page.getByRole('button', { name: '取得順' }).click();
+  await expect(titles).toHaveText([...expected, '前日の記事']);
+  await expect(page.getByText('4 件')).toBeVisible();
 });
 
-test('RSS excerpt stays labelled during generation and after reopening', async ({ page }) => {
+test('RSS excerpt can be summarized without the explanatory note', async ({ page }) => {
   let polls = 0;
   const dialog = await openArticle(page, { bodySource: 'rss' }, (route, item) => {
     if (route.request().method() === 'POST') {
@@ -92,19 +118,21 @@ test('RSS excerpt stays labelled during generation and after reopening', async (
     polls++;
     return route.fulfill({ json: { cluster: { ...item, detailStatus: 'ready', summaryLong: '抜粋に基づく要約です。' } } });
   });
-  await expect(dialog.getByText(/RSSの抜粋/)).toBeVisible();
+  await expect(dialog.getByText(/RSS/)).toHaveCount(0);
   await dialog.getByRole('button', { name: '要約を生成' }).click();
   await dialog.getByRole('button', { name: '閉じる' }).click();
   await page.waitForTimeout(1200);
   expect(polls).toBe(0);
   await page.getByText(title, { exact: true }).click();
   await expect(dialog.getByText('抜粋に基づく要約です。')).toBeVisible();
-  await expect(dialog.getByText(/RSSの抜粋/)).toBeVisible();
+  await expect(dialog.getByText(/RSS/)).toHaveCount(0);
 });
 
 test('publication and collection times remain distinct', async ({ page }) => {
   const publishedAt = '2026-01-03T23:45:00Z';
   const dialog = await openArticle(page, { publishedAt }, route => route.abort());
+  const listTime = page.locator('li button time').first();
+  await expect(listTime).toHaveText(/^2026\/1\/4 8:45/);
   await expect(dialog.getByText(/公開 2026\/1\/4 8:45/)).toBeVisible();
   await expect(dialog.getByText(/^取得 /)).toBeVisible();
   await expect(dialog.locator('time').first()).toHaveAttribute('datetime', publishedAt);

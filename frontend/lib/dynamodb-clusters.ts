@@ -3,6 +3,7 @@ import 'server-only';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, ScanCommand, type ScanCommandInput } from '@aws-sdk/lib-dynamodb';
 
+import { compareByAcquisition } from './cluster-helpers';
 import { ensureStraitsTimesLink } from './article-url';
 import type { ClusterSummary } from './types';
 import { getSourceMetadata } from './source-catalog';
@@ -27,7 +28,6 @@ const MAX_RESULTS =
   Number.isFinite(PARSED_LIMIT) && PARSED_LIMIT > 0
     ? PARSED_LIMIT
     : Number.POSITIVE_INFINITY;
-const IS_UNLIMITED = MAX_RESULTS === Number.POSITIVE_INFINITY;
 
 let documentClient: DynamoDBDocumentClient | null = null;
 
@@ -218,7 +218,6 @@ function cleanOptionalText(value: unknown): string | undefined {
 }
 
 function bodySource(metrics: RawSummaryItem['metrics']): ClusterSummary['bodySource'] {
-  if (metrics?.body_unavailable) return 'headline_only';
   if (metrics?.fallback === 'rss') return 'rss';
   if (metrics?.fetch_seconds !== undefined && !metrics.sources?.includes('rss')) return 'article';
   return 'unknown';
@@ -226,6 +225,7 @@ function bodySource(metrics: RawSummaryItem['metrics']): ClusterSummary['bodySou
 
 function marshallItem(raw: RawSummaryItem): ClusterSummary | null {
   if (raw.expires_at !== undefined && raw.expires_at * 1000 <= Date.now()) return null;
+  if (raw.metrics?.body_unavailable) return null;
   const sourceId = normaliseId(raw.pk, 'SOURCE#');
   const itemId = normaliseId(raw.sk, 'ITEM#');
   if (!sourceId || !itemId) {
@@ -301,20 +301,11 @@ export async function fetchDynamoClusters(): Promise<ClusterSummary[]> {
   let lastEvaluatedKey: Record<string, unknown> | undefined;
 
   do {
-    const remaining = MAX_RESULTS - items.length;
-    if (!IS_UNLIMITED && remaining <= 0) {
-      break;
-    }
-
     const commandInput: ScanCommandInput = {
       TableName: TABLE_NAME,
     };
     if (lastEvaluatedKey) {
       commandInput.ExclusiveStartKey = lastEvaluatedKey;
-    }
-
-    if (!IS_UNLIMITED) {
-      commandInput.Limit = Math.min(50, remaining);
     }
 
     const response = await client.send(new ScanCommand(commandInput));
@@ -326,19 +317,14 @@ export async function fetchDynamoClusters(): Promise<ClusterSummary[]> {
         if (cluster) {
           items.push(cluster);
         }
-        if (!IS_UNLIMITED && items.length >= MAX_RESULTS) {
-          break;
-        }
       }
     }
 
     lastEvaluatedKey = response.LastEvaluatedKey;
-  } while (lastEvaluatedKey && (IS_UNLIMITED || items.length < MAX_RESULTS));
+  } while (lastEvaluatedKey);
 
-  return items.sort(
-    (a, b) =>
-      new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-  );
+  // DynamoDB scans have no chronological order. Apply the limit after sorting.
+  return items.sort(compareByAcquisition).slice(0, MAX_RESULTS);
 }
 
 export function isDynamoConfigured(): boolean {

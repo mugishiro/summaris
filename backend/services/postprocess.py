@@ -305,7 +305,9 @@ def put_summary(payload: Dict[str, Any]) -> None:
     if not (detail and attempt):
         link = ensure_source_link(source_id, article["link"]) or article["link"]
         title = article["title"]
-        translation = cached_translation(existing, title) or _translate_headline(title)
+        translation = cached_translation(existing, title)
+        if not translation and not payload.get("metrics", {}).get("body_unavailable"):
+            translation = _translate_headline(title)
         fields = {"title": _truncate_title(title), "link": link, "metrics": payload.get("metrics", {})}
         if article.get("published_at"):
             fields["published_at"] = article["published_at"]
@@ -378,6 +380,35 @@ def archive_raw_body(payload: Dict[str, Any]) -> str | None:
         LOGGER.warning("Failed to archive raw body: %s", exc)
         return None
     return key
+
+
+def restore_excerpt(payload: Dict[str, Any], existing: dict, text: str) -> dict:
+    """Make an unavailable article visible only once its exact excerpt is archived."""
+    if not archive_raw_body({**payload, "article_body": text}):
+        raise RuntimeError("Cannot publish a recovered excerpt without an archive")
+    title = existing["title"]
+    values = {":rss": {"fallback": "rss", "sources": ["rss"]}, ":link": existing["link"],
+              ":title": title, ":now": int(time.time())}
+    update = "SET #m = :rss"
+    if not cached_translation(existing, title):
+        translated = _translate_headline(title)
+        if translated:
+            update += ", headline_translated = :translated, headline_translation_hash = :hash"
+            values.update({":translated": translated, ":hash": title_hash(title)})
+    try:
+        dynamodb.Table(TABLE_NAME).update_item(
+            Key={"pk": existing["pk"], "sk": existing["sk"]},
+            UpdateExpression=update,
+            ConditionExpression=("attribute_exists(#m.body_unavailable) AND expires_at > :now "
+                                 "AND #link = :link AND #title = :title"),
+            ExpressionAttributeNames={"#m": "metrics", "#link": "link", "#title": "title"},
+            ExpressionAttributeValues=values,
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return {"status": "superseded"}
+        raise
+    return {"status": "recovered"}
 
 
 def store(event: Dict[str, Any]) -> Dict[str, Any]:

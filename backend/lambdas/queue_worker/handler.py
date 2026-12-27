@@ -162,6 +162,7 @@ def _claim_ingestion(key: Dict[str, str]) -> bool:
 
 def _run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
     detail = _is_detail_request(payload)
+    repair = not detail and (payload.get("item") or {}).get("recover_excerpt")
     attempt = (payload.get("request_context") or {}).get("request_id")
     key = _detail_item_key(payload)
     if dynamodb and key:
@@ -172,6 +173,17 @@ def _run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
         if detail and attempt and (existing.get("detail_request_id") != attempt
                                    or existing.get("detail_status") != "pending"):
             return {"status": "superseded"}
+        if repair:
+            item = payload["item"]
+            if (existing.get("link") != item.get("link") or existing.get("expires_at", 0) <= time.time()
+                    or not existing.get("metrics", {}).get("body_unavailable")):
+                return {"status": "superseded"}
+            if not claimed:
+                raise RuntimeError("Article ingestion is already in progress")
+            text = collector.excerpt_text(item.get("rss_excerpt") or "", existing["title"], existing["link"])
+            if not text:
+                return {"status": "no_excerpt"}
+            return postprocess.restore_excerpt(payload, existing, text)
         if not detail and existing:
             return {"status": "duplicate"}
         if not claimed:
@@ -179,6 +191,8 @@ def _run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
             # visibility timeout even if the first worker crashes.
             raise RuntimeError("Article ingestion is already in progress")
 
+    if repair:
+        raise RuntimeError("Recovery requires the original stored article")
     step = "collector"
     try:
         current = _load_article(payload, detail)

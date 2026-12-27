@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { useClusterDetails } from '../hooks/use-cluster-details';
 import {
+  compareByAcquisition,
   deriveDisplayTitle,
   getRegistrationTimestamp,
   groupClustersBySource,
@@ -47,8 +48,8 @@ const SOURCE_CATEGORY_SETS: Record<SourceCategory, ReadonlySet<string>> = {
 };
 
 const VIEW_OPTIONS: ViewOption[] = [
-  { label: '今日取得', key: 'today' },
-  { label: '昨日取得', key: 'yesterday' },
+  { label: '今日', key: 'today' },
+  { label: '昨日', key: 'yesterday' },
   { label: '取得順', key: 'latest' },
 ];
 
@@ -84,9 +85,7 @@ export function ClusterDirectory({ clusters }: Props) {
   }, [normalisedClusters]);
 
   const latestClusters = useMemo(() => {
-    return [...filteredClusters].sort(
-      (a, b) => getRegistrationTimestamp(b) - getRegistrationTimestamp(a)
-    );
+    return [...filteredClusters].sort(compareByAcquisition);
   }, [filteredClusters]);
 
   const [todayClustersBySource, yesterdayClustersBySource] = useMemo(() => {
@@ -132,7 +131,7 @@ export function ClusterDirectory({ clusters }: Props) {
                     {deriveDisplayTitle(cluster)}
                   </span>
                 </span>
-                <DetailStatusBadge status={cluster.detailStatus} bodySource={cluster.bodySource}
+                <DetailStatusBadge status={cluster.detailStatus}
                   className="shrink-0 whitespace-nowrap" />
               </button>
             </li>
@@ -192,8 +191,7 @@ export function ClusterDirectory({ clusters }: Props) {
   const activeClusterDetailState = activeCluster
     ? getDetailState(activeCluster)
     : null;
-  const headlineOnly = activeCluster?.bodySource === 'headline_only';
-  const showSummaryButton = activeClusterDetailState && !headlineOnly &&
+  const showSummaryButton = activeClusterDetailState &&
     activeClusterDetailState.failureReason !== 'expired' &&
     (!activeClusterDetailState.hasSummary || activeClusterDetailState.detailStatus === 'stale');
 
@@ -264,10 +262,10 @@ export function ClusterDirectory({ clusters }: Props) {
       </section>
 
       {viewMode === 'today' &&
-        renderSourceGroups(todayClustersBySource, '本日取得された記事は見つかりませんでした。')}
+        renderSourceGroups(todayClustersBySource, '今日の記事はありません。')}
 
       {viewMode === 'yesterday' &&
-        renderSourceGroups(yesterdayClustersBySource, '昨日取得された記事は見つかりませんでした。')}
+        renderSourceGroups(yesterdayClustersBySource, '昨日の記事はありません。')}
 
       {viewMode === 'latest' && (
         <section>
@@ -302,14 +300,6 @@ export function ClusterDirectory({ clusters }: Props) {
             <section className="flex flex-col gap-6">
               {activeClusterDetailState && (
                 <>
-                  {activeCluster.bodySource === 'rss' && (
-                    <p className="text-xs text-slate-600 dark:text-slate-400">
-                      要約には配信元のRSSの抜粋を使用します。
-                    </p>
-                  )}
-                  {headlineOnly && !activeClusterDetailState.hasSummary && (
-                    <p>本文を取得できなかったため、見出しのみ掲載しています。</p>
-                  )}
                   {showSummaryButton && (
                     <div className="flex flex-wrap items-center gap-3">
                       <button
@@ -337,12 +327,12 @@ export function ClusterDirectory({ clusters }: Props) {
                     </div>
                   )}
                   <div className="flex flex-col gap-2">
-                    {!headlineOnly && activeClusterDetailState.detailStatus === 'partial' && (
+                    {activeClusterDetailState.detailStatus === 'partial' && (
                       <p className="text-sm text-slate-600 dark:text-slate-400">
                         要約はまだ生成されていません。上のボタンから生成できます。
                       </p>
                     )}
-                    {!headlineOnly && activeClusterDetailState.isError && (
+                    {activeClusterDetailState.isError && (
                       <p role="status" className="text-sm text-rose-700 dark:text-rose-300">
                         {activeClusterDetailState.failureReason === 'daily_limit'
                           ? '本日の要約上限に達しました。日本時間の午前9時に再開します。'
@@ -365,7 +355,6 @@ export function ClusterDirectory({ clusters }: Props) {
                 sources={activeCluster.sources}
                 heading="参照記事"
                 primaryHeadline={activeCluster.headline}
-                linkLabel={headlineOnly ? '元記事を読む' : undefined}
               />
             </section>
           </article>

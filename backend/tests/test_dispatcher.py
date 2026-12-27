@@ -183,6 +183,7 @@ def test_source_limit_drains_older_deferred_articles_first(news_db, monkeypatch)
     delivered = []
     source = "times-of-india"
     event = {"source": {"id": source}, "endpoint": {"url": "https://example.com/rss.xml"}}
+    monkeypatch.setattr(dispatcher, "_section_excerpts", lambda now: {})
     entries = [{"link": f"https://example.com/{i}", "title": str(i)} for i in range(53)]
 
     def send(payload):
@@ -233,3 +234,44 @@ def test_nhk_feed_shared_between_dispatcher_and_collector():
     for resolve in [collector._resolve_feed_url, dispatcher._resolve_feed_url]:
         for host in ["www3.nhk.or.jp", "news.web.nhk"]:
             assert resolve(f"https://{host}/news/", None) == "https://news.web.nhk/n-data/conf/na/rss/cat0.xml"
+
+
+def test_optional_feeds_fill_matching_links_and_recover_only_existing_hidden_items(news_db, monkeypatch):
+    import time
+    source = "times-of-india"
+    event = {"source": {"id": source}, "endpoint": {"url": "https://example.com/rss.xml"}}
+    entries = [{"link": f"https://example.com/{i}", "title": str(i)} for i in range(6)]
+    for index in [2, 3, 4]:
+        item = dispatcher._build_item(source, entries[index])
+        news_db.put_item(Item={"pk": "SOURCE#" + source, "sk": "ITEM#" + item["id"],
+                               "link": item["link"], "metrics": {"body_unavailable": 403} if index != 3 else {},
+                               "expires_at": 1 if index == 4 else int(time.time()) + 500})
+
+    def feed(url, headers, **kwargs):
+        if url == event["endpoint"]["url"]:
+            return entries[:2], {}
+        if url == dispatcher.TIMES_SECTION_FEEDS[0]:
+            return [{**entry, "rss_excerpt": "Text " + entry["title"]} for entry in entries[1:]], {}
+        raise TimeoutError("unavailable optional feed")
+
+    stub = StubSQS()
+    monkeypatch.setattr(dispatcher, "sqs", stub)
+    monkeypatch.setattr(dispatcher, "RAW_QUEUE_URL", "queue")
+    monkeypatch.setattr(dispatcher, "_fetch_feed_entries", feed)
+    assert dispatcher.handle(event, None)["messages_enqueued"] == 3
+    articles = [json.loads(c["MessageBody"])["item"] for c in stub.calls]
+    assert [item["title"] for item in articles] == ["0", "1", "2"]
+    assert "rss_excerpt" not in articles[0]
+    assert articles[1]["rss_excerpt"] == "Text 1"
+    assert articles[2]["rss_excerpt"] == "Text 2" and articles[2]["recover_excerpt"]
+
+
+def test_skip_images_and_repeated_titles_when_selecting_a_feed_excerpt():
+    entries = dispatcher._parse_feed(b'''<rss><channel>
+      <item><link>https://example.com/1</link><title>News</title>
+        <description><![CDATA[<a href="/1"><img src="a.jpg" /></a>]]></description></item>
+      <item><link>https://example.com/2</link><title>News</title><description>News</description></item>
+      <item><link>https://example.com/3</link><title>News</title><content>News</content>
+        <description><![CDATA[<p>Additional information.</p>]]></description></item>
+    </channel></rss>''')
+    assert [x.get("rss_excerpt") for x in entries] == [None, None, "Additional information."]

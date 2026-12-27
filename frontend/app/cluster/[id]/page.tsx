@@ -13,7 +13,7 @@ export default async function ClusterDetailPage({ params }: { params: Promise<{ 
   const { id } = await params;
   const cluster = await fetchClusterById(id);
 
-  if (!cluster) {
+  if (!cluster || cluster.bodySource === 'headline_only') {
     notFound();
   }
 
@@ -32,15 +32,11 @@ export default async function ClusterDetailPage({ params }: { params: Promise<{ 
       </header>
       <section className="text-sm leading-relaxed text-slate-300">
         <h2 className="mb-2 text-lg font-semibold text-slate-100">要約</h2>
-        {cluster.bodySource === 'rss' && <p>要約には配信元のRSSの抜粋を使用します。</p>}
-        <p>{cluster.summaryLong?.trim() || (cluster.bodySource === 'headline_only'
-          ? '本文を取得できなかったため、見出しのみ掲載しています。'
-          : '要約はまだ生成されていません。')}</p>
+        <p>{cluster.summaryLong?.trim() || '要約はまだ生成されていません。'}</p>
       </section>
       <section className="text-sm text-slate-300">
         <h3 className="mb-3 text-base font-semibold text-slate-100">参照ソース</h3>
-        <SourceCredits sources={cluster.sources} primaryHeadline={cluster.headline}
-          linkLabel={cluster.bodySource === 'headline_only' ? '元記事を読む' : undefined} />
+        <SourceCredits sources={cluster.sources} primaryHeadline={cluster.headline} />
       </section>
     </div>
   );

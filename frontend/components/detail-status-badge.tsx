@@ -46,14 +46,11 @@ function resolveMeta(status?: ClusterSummary['detailStatus']): StatusMeta {
 
 type DetailStatusBadgeProps = {
   status?: ClusterSummary['detailStatus'];
-  bodySource?: ClusterSummary['bodySource'];
   className?: string;
 };
 
-export function DetailStatusBadge({ status, bodySource, className = '' }: DetailStatusBadgeProps) {
-  const meta = bodySource === 'headline_only' && status !== 'ready' && status !== 'stale'
-    ? { ...DEFAULT_META, label: '見出しのみ' }
-    : resolveMeta(status);
+export function DetailStatusBadge({ status, className = '' }: DetailStatusBadgeProps) {
+  const meta = resolveMeta(status);
   return (
     <span
       className={`inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium ${meta.className} ${className}`}
