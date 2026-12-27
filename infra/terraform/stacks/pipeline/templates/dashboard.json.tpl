@@ -72,11 +72,8 @@
         "title": "Lambda Duration (p95)",
         "region": "${region}",
         "metrics": [
-          [ "AWS/Lambda", "Duration", "FunctionName", "${collector_name}", { "stat": "p95" } ],
-          [ ".", ".", "FunctionName", "${preprocessor_name}", { "stat": "p95" } ],
+          [ "AWS/Lambda", "Duration", "FunctionName", "${content_api_name}", { "stat": "p95" } ],
           [ ".", ".", "FunctionName", "${summarizer_name}", { "stat": "p95" } ],
-          [ ".", ".", "FunctionName", "${postprocess_name}", { "stat": "p95" } ],
-          [ ".", ".", "FunctionName", "${checker_name}", { "stat": "p95" } ],
           [ ".", ".", "FunctionName", "${dispatcher_name}", { "stat": "p95" } ],
           [ ".", ".", "FunctionName", "${queue_worker_name}", { "stat": "p95" } ]
         ],
@@ -92,11 +89,8 @@
         "title": "Lambda Errors",
         "region": "${region}",
         "metrics": [
-          [ "AWS/Lambda", "Errors", "FunctionName", "${collector_name}" ],
-          [ ".", ".", "FunctionName", "${preprocessor_name}" ],
+          [ "AWS/Lambda", "Errors", "FunctionName", "${content_api_name}" ],
           [ ".", ".", "FunctionName", "${summarizer_name}" ],
-          [ ".", ".", "FunctionName", "${postprocess_name}" ],
-          [ ".", ".", "FunctionName", "${checker_name}" ],
           [ ".", ".", "FunctionName", "${dispatcher_name}" ],
           [ ".", ".", "FunctionName", "${queue_worker_name}" ]
         ],

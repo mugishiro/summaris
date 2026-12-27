@@ -93,8 +93,10 @@ in the source status table. The 255-second claim outlasts the worker timeout
 (240 seconds) and expires before the next normal SQS delivery (300 seconds).
 An overlapping delivery can retry until the article is stored. A crash after
 translation and before saving can still require another translation.
-The original checker, collector, preprocessor and store Lambda resources are
-retained for rollback. The current scheduled flow invokes Dispatcher and Queue Worker.
+The scheduled flow invokes Dispatcher and Queue Worker. The other three
+deployed functions serve the Content API, generate summaries and monitor
+the pipeline. Feed checks run inside Dispatcher. Collector and postprocess
+are packaged only inside Queue Worker.
 
 ### Reading and generating summaries
 
@@ -151,10 +153,9 @@ sample, hiding each sampled message for 60 seconds. It never deletes or
 redrives messages. Check the article ID, publication time and worker logs
 before retrying. Do not replay expired articles or permanent access denials.
 
-Run `python3 backend/package_lambdas.py --only dispatcher --only queue_worker --only content_api --only summarizer --only monitor`
-to rebuild the active functions. Rebuild the worker
-whenever collector, postprocess or a shared helper changes. Build all packages
-for a fresh checkout. Check the production workspace, save a backup of the
+Run `python3 backend/package_lambdas.py` to build the five active packages.
+After changing collector or postprocess, rebuild with `--only queue_worker`.
+Rebuild all packages after modifying shared helpers. Check the production workspace, save a backup of the
 Terraform state, and review the complete plan before applying changes.
 Publish new static assets before replacing the HTML. Keep older assets available
 for cached pages.

@@ -10,15 +10,15 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 LAMBDAS = ROOT / "backend" / "lambdas"
+# Collector and postprocess are Python modules bundled into the worker.
+DEPLOYABLE = ("content_api", "dispatcher", "monitor", "queue_worker", "summarizer")
 
 
 def main() -> None:
-    sources = sorted(LAMBDAS.glob("*/handler.py"))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--only", action="append", choices=[source.parent.name for source in sources])
+    parser.add_argument("--only", action="append", choices=DEPLOYABLE)
     args = parser.parse_args()
-    if args.only:
-        sources = [source for source in sources if source.parent.name in args.only]
+    sources = [LAMBDAS / name / "handler.py" for name in DEPLOYABLE if not args.only or name in args.only]
     output = ROOT / "dist"
     output.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="news-lambda-") as temporary:

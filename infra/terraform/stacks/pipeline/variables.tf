@@ -38,32 +38,8 @@ variable "enable_raw_archive_lifecycle" {
   default     = true
 }
 
-variable "collector_package" {
-  description = "Path to collector Lambda zip (required if enable_lambda_deployment)"
-  type        = string
-  default     = null
-}
-
-variable "preprocessor_package" {
-  description = "Path to preprocessor Lambda zip (required if enable_lambda_deployment)"
-  type        = string
-  default     = null
-}
-
 variable "summarizer_package" {
   description = "Path to summarizer Lambda zip (required if enable_lambda_deployment)"
-  type        = string
-  default     = null
-}
-
-variable "postprocess_package" {
-  description = "Path to postprocess Lambda zip (required if enable_lambda_deployment)"
-  type        = string
-  default     = null
-}
-
-variable "checker_package" {
-  description = "Path to checker Lambda zip (required if enable_lambda_deployment)"
   type        = string
   default     = null
 }
@@ -117,28 +93,6 @@ variable "scheduler_sources" {
   default = []
 }
 
-variable "collector_lambda_arn" {
-  description = "Existing collector Lambda ARN (used when enable_lambda_deployment=false)"
-  type        = string
-  default     = ""
-
-  validation {
-    condition     = var.enable_lambda_deployment || var.collector_lambda_arn != ""
-    error_message = "collector_lambda_arn must be set when enable_lambda_deployment is false."
-  }
-}
-
-variable "preprocessor_lambda_arn" {
-  description = "Existing preprocessor Lambda ARN (used when enable_lambda_deployment=false)"
-  type        = string
-  default     = ""
-
-  validation {
-    condition     = var.enable_lambda_deployment || var.preprocessor_lambda_arn != ""
-    error_message = "preprocessor_lambda_arn must be set when enable_lambda_deployment is false."
-  }
-}
-
 variable "summarizer_lambda_arn" {
   description = "Existing summarizer Lambda ARN (used when enable_lambda_deployment=false)"
   type        = string
@@ -147,28 +101,6 @@ variable "summarizer_lambda_arn" {
   validation {
     condition     = var.enable_lambda_deployment || var.summarizer_lambda_arn != ""
     error_message = "summarizer_lambda_arn must be set when enable_lambda_deployment is false."
-  }
-}
-
-variable "postprocess_lambda_arn" {
-  description = "Existing postprocess Lambda ARN (used when enable_lambda_deployment=false)"
-  type        = string
-  default     = ""
-
-  validation {
-    condition     = var.enable_lambda_deployment || var.postprocess_lambda_arn != ""
-    error_message = "postprocess_lambda_arn must be set when enable_lambda_deployment is false."
-  }
-}
-
-variable "checker_lambda_arn" {
-  description = "Existing checker Lambda ARN (used when enable_lambda_deployment=false)"
-  type        = string
-  default     = ""
-
-  validation {
-    condition     = var.enable_lambda_deployment || var.checker_lambda_arn != ""
-    error_message = "checker_lambda_arn must be set when enable_lambda_deployment is false."
   }
 }
 
@@ -234,8 +166,8 @@ variable "summarizer_error_alarm_threshold" {
   default     = 1
 }
 
-variable "postprocess_error_alarm_threshold" {
-  description = "Number of postprocess Lambda errors within five minutes required to raise the alarm"
+variable "queue_worker_error_alarm_threshold" {
+  description = "Number of queue worker Lambda errors within five minutes required to raise the alarm"
   type        = number
   default     = 1
 }
@@ -323,7 +255,7 @@ variable "cloudflare_api_token_secret_name" {
 }
 
 variable "enable_title_translation" {
-  description = "Enable cached Japanese headline translation in postprocess Lambda"
+  description = "Enable cached Japanese headline translation in queue worker Lambda"
   type        = bool
   default     = true
 }
@@ -355,7 +287,7 @@ variable "max_daily_title_translations" {
 }
 
 variable "enable_summary_translation" {
-  description = "Enable Cloudflare-based summary translation in postprocess Lambda"
+  description = "Enable Cloudflare-based summary translation in queue worker Lambda"
   type        = bool
   default     = true
 }
@@ -374,12 +306,6 @@ variable "detail_pending_timeout_seconds" {
 
 variable "summary_ttl_seconds" {
   description = "Seconds to retain summary records in DynamoDB"
-  type        = number
-  default     = 172800
-}
-
-variable "source_status_ttl_seconds" {
-  description = "Seconds to retain source status records in DynamoDB"
   type        = number
   default     = 172800
 }

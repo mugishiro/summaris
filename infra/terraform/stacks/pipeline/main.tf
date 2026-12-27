@@ -19,11 +19,7 @@ provider "aws" {
 
 locals {
   project_prefix     = "${var.environment}-${var.project_name}"
-  collector_arn      = var.enable_lambda_deployment ? module.lambda_collector[0].arn : var.collector_lambda_arn
-  preprocessor_arn   = var.enable_lambda_deployment ? module.lambda_preprocessor[0].arn : var.preprocessor_lambda_arn
   summarizer_arn     = var.enable_lambda_deployment ? module.lambda_summarizer[0].arn : var.summarizer_lambda_arn
-  store_arn          = var.enable_lambda_deployment ? module.lambda_postprocess[0].arn : var.postprocess_lambda_arn
-  checker_arn        = var.enable_lambda_deployment ? module.lambda_checker[0].arn : var.checker_lambda_arn
   dispatcher_arn     = var.enable_lambda_deployment ? module.lambda_dispatcher[0].arn : var.dispatcher_lambda_arn
   queue_worker_arn   = var.enable_lambda_deployment ? module.lambda_queue_worker[0].arn : var.queue_worker_lambda_arn
   content_api_arn    = var.enable_lambda_deployment ? module.lambda_content_api[0].arn : var.content_api_lambda_arn
@@ -36,11 +32,7 @@ locals {
   custom_domain_name = trimspace(var.frontend_custom_domain_name)
   lambda_packages = {
     for name, package in {
-      collector    = var.collector_package
-      preprocessor = var.preprocessor_package
       summarizer   = var.summarizer_package
-      postprocess  = var.postprocess_package
-      checker      = var.checker_package
       dispatcher   = var.dispatcher_package
       queue_worker = var.queue_worker_package
       content_api  = var.content_api_package
@@ -377,10 +369,7 @@ data "aws_iam_policy_document" "lambda_inline" {
       "lambda:InvokeFunction"
     ]
     resources = [
-      local.collector_arn,
-      local.preprocessor_arn,
       local.summarizer_arn,
-      local.store_arn,
       local.queue_worker_arn
     ]
   }
@@ -393,42 +382,6 @@ data "aws_iam_policy_document" "lambda_inline" {
     ]
     resources = [aws_sns_topic.alerts.arn]
   }
-}
-
-module "lambda_collector" {
-  count  = var.enable_lambda_deployment ? 1 : 0
-  source = "../../modules/lambda_function"
-
-  function_name    = "${local.project_prefix}-collector"
-  role_arn         = aws_iam_role.lambda[0].arn
-  handler          = "handler.lambda_handler"
-  runtime          = "python3.11"
-  filename         = local.lambda_packages.collector
-  source_code_hash = filebase64sha256(local.lambda_packages.collector)
-  timeout          = 20
-
-  tags = merge(var.default_tags, { Service = "collector" })
-}
-
-module "lambda_preprocessor" {
-  count  = var.enable_lambda_deployment ? 1 : 0
-  source = "../../modules/lambda_function"
-
-  function_name    = "${local.project_prefix}-preprocessor"
-  role_arn         = aws_iam_role.lambda[0].arn
-  handler          = "handler.lambda_handler"
-  runtime          = "python3.11"
-  filename         = local.lambda_packages.preprocessor
-  source_code_hash = filebase64sha256(local.lambda_packages.preprocessor)
-  timeout          = 240
-
-  environment = {
-    SIMHASH_BITS             = "64"
-    LANGUAGE_SCORE_THRESHOLD = "0.5"
-    DEFAULT_LANGUAGE         = "unknown"
-  }
-
-  tags = merge(var.default_tags, { Service = "preprocessor" })
 }
 
 module "lambda_summarizer" {
@@ -458,26 +411,6 @@ module "lambda_summarizer" {
   tags = merge(var.default_tags, { Service = "summarizer" })
 }
 
-module "lambda_checker" {
-  count  = var.enable_lambda_deployment ? 1 : 0
-  source = "../../modules/lambda_function"
-
-  function_name    = "${local.project_prefix}-checker"
-  role_arn         = aws_iam_role.lambda[0].arn
-  handler          = "handler.lambda_handler"
-  runtime          = "python3.11"
-  filename         = local.lambda_packages.checker
-  source_code_hash = filebase64sha256(local.lambda_packages.checker)
-  timeout          = 15
-
-  environment = {
-    SOURCE_STATUS_TABLE       = module.source_status_table.name
-    SOURCE_STATUS_TTL_SECONDS = tostring(var.source_status_ttl_seconds)
-  }
-
-  tags = merge(var.default_tags, { Service = "checker" })
-}
-
 module "lambda_dispatcher" {
   count  = var.enable_lambda_deployment ? 1 : 0
   source = "../../modules/lambda_function"
@@ -499,8 +432,19 @@ module "lambda_dispatcher" {
   tags = merge(var.default_tags, { Service = "dispatcher" })
 }
 
-locals {
-  storage_environment = {
+module "lambda_queue_worker" {
+  count  = var.enable_lambda_deployment ? 1 : 0
+  source = "../../modules/lambda_function"
+
+  function_name    = "${local.project_prefix}-queue-worker"
+  role_arn         = aws_iam_role.lambda[0].arn
+  handler          = "handler.lambda_handler"
+  runtime          = "python3.11"
+  filename         = local.lambda_packages.queue_worker
+  source_code_hash = filebase64sha256(local.lambda_packages.queue_worker)
+  timeout          = 240
+
+  environment = {
     SUMMARY_TABLE_NAME                   = module.summary_table.name
     RAW_BUCKET_NAME                      = module.raw_archive_bucket.bucket_name
     ENABLE_TITLE_TRANSLATION             = tostring(var.enable_title_translation)
@@ -517,46 +461,9 @@ locals {
     CLOUDFLARE_TRANSLATE_TIMEOUT_SECONDS = tostring(var.cloudflare_translate_timeout_seconds)
     CLOUDFLARE_TRANSLATE_SOURCE_LANG     = var.cloudflare_translate_source_lang
     CLOUDFLARE_API_TOKEN_SECRET_NAME     = var.cloudflare_api_token_secret_name
+    SUMMARIZER_LAMBDA_ARN                = local.summarizer_arn
+    ALERT_TOPIC_ARN                      = aws_sns_topic.alerts.arn
   }
-}
-
-module "lambda_postprocess" {
-  count  = var.enable_lambda_deployment ? 1 : 0
-  source = "../../modules/lambda_function"
-
-  function_name    = "${local.project_prefix}-store"
-  role_arn         = aws_iam_role.lambda[0].arn
-  handler          = "handler.lambda_handler"
-  runtime          = "python3.11"
-  filename         = local.lambda_packages.postprocess
-  source_code_hash = filebase64sha256(local.lambda_packages.postprocess)
-  timeout          = 240
-
-  environment = local.storage_environment
-
-  tags = merge(var.default_tags, { Service = "postprocess" })
-}
-
-module "lambda_queue_worker" {
-  count  = var.enable_lambda_deployment ? 1 : 0
-  source = "../../modules/lambda_function"
-
-  function_name    = "${local.project_prefix}-queue-worker"
-  role_arn         = aws_iam_role.lambda[0].arn
-  handler          = "handler.lambda_handler"
-  runtime          = "python3.11"
-  filename         = local.lambda_packages.queue_worker
-  source_code_hash = filebase64sha256(local.lambda_packages.queue_worker)
-  timeout          = 240
-
-  environment = merge(local.storage_environment, {
-    # Retain legacy settings for a safe in-place upgrade and rollback.
-    COLLECTOR_LAMBDA_ARN    = local.collector_arn
-    PREPROCESSOR_LAMBDA_ARN = local.preprocessor_arn
-    STORE_LAMBDA_ARN        = local.store_arn
-    SUMMARIZER_LAMBDA_ARN   = local.summarizer_arn
-    ALERT_TOPIC_ARN         = aws_sns_topic.alerts.arn
-  })
 
   tags = merge(var.default_tags, { Service = "queue-worker" })
 }
@@ -691,17 +598,9 @@ resource "aws_iam_role_policy" "sfn_invoke_lambda" {
 
 data "aws_iam_policy_document" "sfn_invoke_lambda" {
   statement {
-    actions = ["lambda:InvokeFunction"]
-    effect  = "Allow"
-    resources = [
-      local.collector_arn,
-      local.preprocessor_arn,
-      local.summarizer_arn,
-      local.checker_arn,
-      local.dispatcher_arn,
-      local.store_arn,
-      local.queue_worker_arn
-    ]
+    actions   = ["lambda:InvokeFunction"]
+    effect    = "Allow"
+    resources = [local.dispatcher_arn]
   }
 }
 
@@ -761,11 +660,8 @@ resource "aws_cloudwatch_dashboard" "pipeline" {
   dashboard_name = "${local.project_prefix}-pipeline"
   dashboard_body = templatefile("${path.module}/templates/dashboard.json.tpl", {
     state_machine_name = module.pipeline_state_machine.name
-    collector_name     = var.enable_lambda_deployment ? module.lambda_collector[0].name : "collector"
-    preprocessor_name  = var.enable_lambda_deployment ? module.lambda_preprocessor[0].name : "preprocessor"
+    content_api_name   = var.enable_lambda_deployment ? module.lambda_content_api[0].name : "content-api"
     summarizer_name    = var.enable_lambda_deployment ? module.lambda_summarizer[0].name : "summarizer"
-    postprocess_name   = var.enable_lambda_deployment ? module.lambda_postprocess[0].name : "postprocess"
-    checker_name       = var.enable_lambda_deployment ? module.lambda_checker[0].name : "checker"
     dispatcher_name    = var.enable_lambda_deployment ? module.lambda_dispatcher[0].name : "dispatcher"
     queue_worker_name  = var.enable_lambda_deployment ? module.lambda_queue_worker[0].name : "queue-worker"
     summary_table_name = module.summary_table.name
@@ -794,13 +690,13 @@ resource "aws_cloudwatch_metric_alarm" "summarizer_errors" {
   }
 }
 
-resource "aws_cloudwatch_metric_alarm" "postprocess_errors" {
+resource "aws_cloudwatch_metric_alarm" "queue_worker_errors" {
   count               = var.enable_lambda_deployment && var.enable_monitoring ? 1 : 0
-  alarm_name          = "${local.project_prefix}-postprocess-errors"
-  alarm_description   = "prod postprocess Lambda errors detected (sum >= 1 in 5 minutes)"
+  alarm_name          = "${local.project_prefix}-queue-worker-errors"
+  alarm_description   = "Queue worker Lambda errors detected (sum >= 1 in 5 minutes)"
   comparison_operator = "GreaterThanOrEqualToThreshold"
   evaluation_periods  = 1
-  threshold           = var.postprocess_error_alarm_threshold
+  threshold           = var.queue_worker_error_alarm_threshold
   metric_name         = "Errors"
   namespace           = "AWS/Lambda"
   period              = 300
@@ -810,7 +706,7 @@ resource "aws_cloudwatch_metric_alarm" "postprocess_errors" {
   ok_actions          = [aws_sns_topic.alerts.arn]
 
   dimensions = {
-    FunctionName = module.lambda_postprocess[0].name
+    FunctionName = module.lambda_queue_worker[0].name
   }
 }
 
