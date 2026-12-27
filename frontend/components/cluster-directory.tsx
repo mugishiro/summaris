@@ -88,7 +88,7 @@ export function ClusterDirectory({ clusters }: Props) {
   const today = useToday();
   const [activeClusterId, setActiveClusterId] = useState<string | null>(null);
   const { normalisedClusters, clusterDetails, ensureDetailSummary, getDetailState } =
-    useClusterDetails(clusters, activeClusterId);
+    useClusterDetails(clusters);
   const [sourceCategory, setSourceCategory] = useState<SourceCategory>('all');
   const [viewMode, setViewMode] = useState<ViewMode>('today');
   const filteredClusters = useMemo(() => {

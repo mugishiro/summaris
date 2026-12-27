@@ -20,7 +20,6 @@ test.use({ timezoneId: 'Asia/Tokyo', viewport: { width: 375, height: 740 } });
 
 // Run the deployed static export with every API request intercepted locally.
 async function openList(page, items, onDetail, onList) {
-  const item = items[0];
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
     if (url.origin !== site) return route.abort();
@@ -28,9 +27,8 @@ async function openList(page, items, onDetail, onList) {
       if (onList) return onList(route, url);
       return route.fulfill({ json: { clusters: items } });
     }
-    if (url.pathname === '/api/cluster/' + item.id + '/detail') {
-      return onDetail(route, item);
-    }
+    const item = items.find((entry) => url.pathname === '/api/cluster/' + entry.id + '/detail');
+    if (item) return onDetail(route, item);
     if (url.pathname === '/' || url.pathname.startsWith('/_next/') || url.pathname === '/icon.svg') {
       return route.fulfill({ path: path.join(dist, url.pathname === '/' ? 'index.html' : url.pathname) });
     }
@@ -43,6 +41,13 @@ async function openArticle(page, changes, onDetail) {
   await openList(page, [{ ...article, ...changes }], onDetail);
   await page.getByText(title, { exact: true }).click();
   return page.locator('article');
+}
+
+function setHidden(page, hidden) {
+  return page.evaluate((value) => {
+    Object.defineProperty(document, 'hidden', { value, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
 }
 
 test('local midnight moves articles to yesterday before the next fetch', async ({ page }) => {
@@ -99,16 +104,12 @@ test('background tab waits until visible and refreshes once on return', async ({
     calls++;
     return route.fulfill({ json: { clusters: [{ ...item, headlineJa: title + calls }] } });
   });
-  const setHidden = (hidden) => page.evaluate((value) => {
-    Object.defineProperty(document, 'hidden', { value, configurable: true });
-    document.dispatchEvent(new Event('visibilitychange'));
-  }, hidden);
   await expect(page.getByText(title + '1')).toBeVisible();
-  await setHidden(true);
+  await setHidden(page, true);
   await page.clock.fastForward(900000);
   expect(calls).toBe(1);
-  await setHidden(false);
-  await setHidden(false);
+  await setHidden(page, false);
+  await setHidden(page, false);
   await expect(page.getByText(title + '2')).toBeVisible();
   expect(calls).toBe(2);
 });
@@ -178,7 +179,7 @@ test('hide headline-only entries and keep collection order after generation and 
   await expect(page.getByText('4 件')).toBeVisible();
 });
 
-test('RSS excerpt can be summarized without the explanatory note', async ({ page }) => {
+test('RSS summary finishes on the list after closing the dialog', async ({ page }) => {
   let polls = 0;
   const dialog = await openArticle(page, { bodySource: 'rss' }, (route, item) => {
     if (route.request().method() === 'POST') {
@@ -190,11 +191,108 @@ test('RSS excerpt can be summarized without the explanatory note', async ({ page
   await expect(dialog.getByText(/RSS/)).toHaveCount(0);
   await dialog.getByRole('button', { name: '要約を生成' }).click();
   await dialog.getByRole('button', { name: '閉じる' }).click();
-  await page.waitForTimeout(1200);
-  expect(polls).toBe(0);
+  await expect(page.getByText('要約済み')).toBeVisible();
+  expect(polls).toBe(1);
   await page.getByText(title, { exact: true }).click();
   await expect(dialog.getByText('抜粋に基づく要約です。')).toBeVisible();
   await expect(dialog.getByText(/RSS/)).toHaveCount(0);
+});
+
+test('reload after completion reconciles a stale list without another POST', async ({ page }) => {
+  let posts = 0;
+  let reads = 0;
+  const dialog = await openArticle(page, {}, (route, item) => {
+    if (route.request().method() === 'POST') {
+      posts++;
+      return route.fulfill({ status: 202, json: { cluster: { ...item, detailStatus: 'pending' } } });
+    }
+    reads++;
+    return route.fulfill({ json: { cluster: { ...item, detailStatus: 'ready', summaryLong: '保存済みの要約です。' } } });
+  });
+  await dialog.getByRole('button', { name: '要約を生成' }).click();
+  await expect(dialog.getByText('保存済みの要約です。')).toBeVisible();
+  // The list still returns the original partial record, as on a CloudFront hit.
+  await page.reload();
+  await expect(page.getByText('要約済み')).toBeVisible();
+  await page.getByText(title, { exact: true }).click();
+  await expect(dialog.getByText('保存済みの要約です。')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: '要約を生成' })).toHaveCount(0);
+  expect(posts).toBe(1);
+  expect(reads).toBe(2);
+});
+
+test('reload during generation follows the original request even if the list is behind', async ({ page }) => {
+  let posts = 0;
+  let reads = 0;
+  const dialog = await openArticle(page, {}, (route, item) => {
+    if (route.request().method() === 'POST') {
+      posts++;
+      return route.fulfill({ status: 202, json: { cluster: { ...item, detailStatus: 'pending' } } });
+    }
+    reads++;
+    const result = reads === 1 ? { detailStatus: 'pending' }
+      : { detailStatus: 'ready', summaryLong: '処理が完了しました。' };
+    return route.fulfill({ json: { cluster: { ...item, ...result } } });
+  });
+  const accepted = page.waitForResponse((response) => response.status() === 202);
+  await dialog.getByRole('button', { name: '要約を生成' }).click();
+  await accepted;
+  await page.reload();
+  await expect(page.getByText('生成中…', { exact: true })).toBeVisible();
+  await expect(page.getByText('要約済み')).toBeVisible({ timeout: 8500 });
+  expect(posts).toBe(1);
+  expect(reads).toBe(2);
+});
+
+test('two closed dialogs finish independently, including failure, without browser storage', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'sessionStorage', { get() { throw new Error('blocked'); } });
+  });
+  const other = { ...article, id: 'b', headlineJa: '次の記事' };
+  const posts = [];
+  await openList(page, [article, other], (route, item) => {
+    if (route.request().method() === 'POST') {
+      posts.push(item.id);
+      return route.fulfill({ status: 202, json: { cluster: { ...item, detailStatus: 'pending' } } });
+    }
+    const result = item.id === other.id ? { detailStatus: 'failed', detailFailureReason: 'daily_limit' }
+      : { detailStatus: 'ready', summaryLong: '記事の要約です。' };
+    return route.fulfill({ json: { cluster: { ...item, ...result } } });
+  });
+  for (const item of [article, other]) {
+    await page.getByText(item.headlineJa, { exact: true }).click();
+    await page.getByRole('button', { name: '要約を生成' }).click();
+    await page.getByRole('button', { name: '閉じる' }).click();
+  }
+  await expect(page.getByText('要約済み')).toBeVisible();
+  await expect(page.getByText('生成失敗')).toBeVisible();
+  expect(posts).toEqual([article.id, other.id]);
+});
+
+test('closing before POST acknowledgement and hiding the tab pauses checks until return', async ({ page }) => {
+  await page.clock.install();
+  let release;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  let reads = 0;
+  const dialog = await openArticle(page, {}, async (route, item) => {
+    if (route.request().method() === 'POST') {
+      await waiting;
+      return route.fulfill({ status: 202, json: { cluster: { ...item, detailStatus: 'pending' } } });
+    }
+    reads++;
+    return route.fulfill({ json: { cluster: { ...item, detailStatus: 'ready', summaryLong: '確認を再開しました。' } } });
+  });
+  const accepted = page.waitForResponse((response) => response.status() === 202);
+  await dialog.getByRole('button', { name: '要約を生成' }).click();
+  await dialog.getByRole('button', { name: '閉じる' }).click();
+  await setHidden(page, true);
+  release();
+  await accepted;
+  await page.clock.fastForward(60000);
+  expect(reads).toBe(0);
+  await setHidden(page, false);
+  await expect(page.getByText('要約済み')).toBeVisible();
+  expect(reads).toBe(1);
 });
 
 test('publication and collection times remain distinct', async ({ page }) => {

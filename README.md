@@ -161,8 +161,15 @@ its article is still published.
 Generation failures can be retried after 30 seconds, or at 00:00 UTC for the
 daily quota. The worker uses the Lambda error type
 `DailySummaryLimitExceeded` to distinguish this case from transient failures.
-A pending attempt can be replaced after 15 minutes. The browser
-polls the open article while visible with delays of 1, 2, 4, 8 and then 10 seconds.
+A pending attempt can be replaced after 15 minutes. While the tab is visible,
+the browser checks each pending article independently, including after its
+dialog closes. Checks use delays of 1, 2, 4, 8 and then 10 seconds, with a
+limit of 25 attempts per article. Returning to the tab resumes checks.
+The tab remembers recently requested or completed IDs and their two-minute
+deadlines in session storage. If a cached list still reports an ungenerated
+article after a reload, the browser reads its uncached detail endpoint.
+Only a button click can submit a generation request. Summary text stays
+out of browser storage.
 
 ### Verification and operations
 
