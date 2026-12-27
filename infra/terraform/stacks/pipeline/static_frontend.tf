@@ -79,7 +79,7 @@ resource "aws_cloudfront_cache_policy" "article_list" {
     headers_config { header_behavior = "none" }
     query_strings_config {
       query_string_behavior = "whitelist"
-      query_strings { items = ["limit"] }
+      query_strings { items = ["limit", "view"] }
     }
   }
 }

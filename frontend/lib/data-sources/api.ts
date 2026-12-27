@@ -91,7 +91,8 @@ export function isApiConfigured(): boolean {
 }
 
 export async function fetchClustersViaApi(
-  init?: NextFetchInit
+  init?: NextFetchInit,
+  view?: 'compact'
 ): Promise<ClusterSummary[]> {
   if (!API_BASE_URL) {
     throw new ClusterDataError('API base URL is not configured', [
@@ -99,7 +100,8 @@ export async function fetchClustersViaApi(
     ]);
   }
 
-  const url = buildApiUrl(CLUSTERS_ENDPOINT);
+  const endpoint = buildApiUrl(CLUSTERS_ENDPOINT);
+  const url = view ? endpoint + (endpoint.includes('?') ? '&' : '?') + 'view=' + view : endpoint;
 
   const { headers: initHeaders, cache: initCache, ...otherInit } = init ?? {};
   const requestInit: NextFetchInit = {

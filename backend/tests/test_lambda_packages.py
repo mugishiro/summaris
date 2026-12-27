@@ -20,7 +20,7 @@ def test_lambda_package_is_self_contained(name, tmp_path):
     with zipfile.ZipFile(BACKEND.parent / "dist" / f"{name}.zip") as archive:
         assert archive.read("handler.py") == (LAMBDAS / name / "handler.py").read_bytes()
         for directory in ("shared", "services"):
-            included = name == "queue_worker" or (directory == "shared" and name != "monitor")
+            included = name == "queue_worker" or directory == "shared"
             for source in (BACKEND / directory).glob("*.py"):
                 member = f"backend/{directory}/{source.name}"
                 if included:

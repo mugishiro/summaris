@@ -36,14 +36,13 @@ def main() -> None:
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "bin"))
             shutil.copy2(source, staging / "handler.py")
             # Preserve the same package imports in tests and in Lambda.
-            if source.parent.name != "monitor":
-                package = staging / "backend"
-                package.mkdir()
-                shutil.copy2(BACKEND / "__init__.py", package)
-                modules = ("shared", "services") if source.parent.name == "queue_worker" else ("shared",)
-                for module in modules:
-                    shutil.copytree(BACKEND / module, package / module,
-                                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            package = staging / "backend"
+            package.mkdir()
+            shutil.copy2(BACKEND / "__init__.py", package)
+            modules = ("shared", "services") if source.parent.name == "queue_worker" else ("shared",)
+            for module in modules:
+                shutil.copytree(BACKEND / module, package / module,
+                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             target = output / f"{source.parent.name}.zip"
             pending = target.with_suffix(".zip.tmp")
             with zipfile.ZipFile(pending, "w", zipfile.ZIP_DEFLATED) as archive:

@@ -3,6 +3,7 @@ from urllib.parse import urlparse
 
 NHK_FEED = "https://news.web.nhk/n-data/conf/na/rss/cat0.xml"
 KNOWN_FEEDS = {
+    "www.africanews.com": "https://www.africanews.com/feed/rss",
     "www.bbc.com": "https://feeds.bbci.co.uk/news/world/rss.xml",
     "bbc.com": "https://feeds.bbci.co.uk/news/world/rss.xml",
     "www.bbc.co.uk": "https://feeds.bbci.co.uk/news/world/rss.xml",

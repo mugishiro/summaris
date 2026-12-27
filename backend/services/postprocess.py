@@ -12,6 +12,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from backend.shared.article_index import index_keys
 from backend.shared.cloudflare import (
     CloudflareIntegrationError,
     call_cloudflare_ai,
@@ -309,6 +310,10 @@ def put_summary(payload: Dict[str, Any]) -> None:
         if not translation and not payload.get("metrics", {}).get("body_unavailable"):
             translation = _translate_headline(title)
         fields = {"title": _truncate_title(title), "link": link, "metrics": payload.get("metrics", {})}
+        if fields["metrics"].get("body_unavailable"):
+            remove.extend(["list_pk", "list_sk"])
+        else:
+            fields.update(index_keys(existing.get("created_at", now), article["id"]))
         if article.get("published_at"):
             fields["published_at"] = article["published_at"]
         if translation:
@@ -389,7 +394,9 @@ def restore_excerpt(payload: Dict[str, Any], existing: dict, text: str) -> dict:
     title = existing["title"]
     values = {":rss": {"fallback": "rss", "sources": ["rss"]}, ":link": existing["link"],
               ":title": title, ":now": int(time.time())}
-    update = "SET #m = :rss"
+    keys = index_keys(existing["created_at"], existing["sk"].removeprefix("ITEM#"))
+    values.update({":pk": keys["list_pk"], ":sk": keys["list_sk"], ":created": existing["created_at"]})
+    update = "SET #m = :rss, list_pk = :pk, list_sk = :sk"
     if not cached_translation(existing, title):
         translated = _translate_headline(title)
         if translated:
@@ -400,7 +407,7 @@ def restore_excerpt(payload: Dict[str, Any], existing: dict, text: str) -> dict:
             Key={"pk": existing["pk"], "sk": existing["sk"]},
             UpdateExpression=update,
             ConditionExpression=("attribute_exists(#m.body_unavailable) AND expires_at > :now "
-                                 "AND #link = :link AND #title = :title"),
+                                 "AND #link = :link AND #title = :title AND created_at = :created"),
             ExpressionAttributeNames={"#m": "metrics", "#link": "link", "#title": "title"},
             ExpressionAttributeValues=values,
         )

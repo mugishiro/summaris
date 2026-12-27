@@ -21,8 +21,10 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 import boto3
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import BotoCoreError, ClientError
 
+from backend.shared.article_index import PUBLIC, visibility
 from backend.shared.feeds import NHK_FEED
 from backend.shared.url import ensure_source_link
 from backend.shared.detail import mark_failed
@@ -43,6 +45,7 @@ def _safe_int_env(key: str, default: int) -> int:
 
 
 SUMMARY_TABLE_NAME = os.getenv("SUMMARY_TABLE_NAME", "")
+ARTICLE_INDEX_NAME = os.getenv("ARTICLE_INDEX_NAME")
 DEFAULT_LIMIT = _safe_int_env("API_CLUSTER_LIMIT", 0)  # 0 or negative => unlimited
 DETAIL_TTL_SECONDS = _safe_int_env("DETAIL_TTL_SECONDS", 43200)
 DETAIL_PENDING_TIMEOUT_SECONDS = _safe_int_env("DETAIL_PENDING_TIMEOUT_SECONDS", 900)
@@ -102,6 +105,13 @@ SOURCE_CATALOG: Dict[str, Dict[str, Any]] = {
         "url": "https://timesofindia.indiatimes.com/",
         "feed_url": "https://timesofindia.indiatimes.com/rssfeedstopstories.cms",
         "default_topics": ["国際", "インド"],
+    },
+    "africanews": {
+        "id": "africanews",
+        "name": "Africanews",
+        "url": "https://www.africanews.com/",
+        "feed_url": "https://www.africanews.com/feed/rss",
+        "default_topics": ["国際", "アフリカ"],
     },
     "allafrica-latest": {
         "id": "allafrica-latest",
@@ -267,16 +277,11 @@ def _body_source(raw_item: Dict[str, Any]) -> str:
 
 
 def _marshall_item(raw_item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    expires = _maybe_epoch_seconds(raw_item.get("expires_at"))
-    if expires is not None and expires <= time.time():
+    if visibility(raw_item, time.time()) != "public":
         return None
     body_source = _body_source(raw_item)
-    if body_source == "headline_only":
-        return None
     source_id = _normalise_id(raw_item.get("pk"), "SOURCE#")
     item_id = _normalise_id(raw_item.get("sk"), "ITEM#")
-    if not source_id or not item_id:
-        return None
 
     summaries = raw_item.get("summaries") or {}
     summary_long = _derive_summary_long(summaries)
@@ -363,36 +368,54 @@ def _marshall_item(raw_item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-def _scan_clusters(limit: int) -> List[Dict[str, Any]]:
+def _list_clusters(limit: int) -> List[Dict[str, Any]]:
     table = _table()
     items: List[Dict[str, Any]] = []
-    last_evaluated_key: Optional[Dict[str, Any]] = None
+    params: Dict[str, Any] = {}
+    if ARTICLE_INDEX_NAME:
+        params.update(IndexName=ARTICLE_INDEX_NAME, KeyConditionExpression=Key("list_pk").eq(PUBLIC),
+                      FilterExpression=Attr("expires_at").not_exists() | Attr("expires_at").gt(int(time.time())))
     while True:
-        scan_kwargs: Dict[str, Any] = {}
-        if last_evaluated_key:
-            scan_kwargs["ExclusiveStartKey"] = last_evaluated_key
-
-        try:
-            response = table.scan(**scan_kwargs)
-        except (ClientError, BotoCoreError) as exc:
-            LOGGER.error("Failed to scan DynamoDB: %s", exc)
-            raise
-
-        records = response.get("Items", [])
-        for record in records:
+        if ARTICLE_INDEX_NAME:
+            if limit > 0:
+                params["Limit"] = limit - len(items)
+            response = table.query(**params)
+        else:
+            # Existing deployments can keep serving the list during the backfill.
+            response = table.scan(**params)
+        for record in response.get("Items", []):
             cluster = _marshall_item(record)
             if cluster:
                 items.append(cluster)
-
-        last_evaluated_key = response.get("LastEvaluatedKey")
-        if not last_evaluated_key:
+        # TTL deletion is asynchronous. Expired rows do not consume the limit.
+        if ARTICLE_INDEX_NAME and 0 < limit <= len(items):
+            return items
+        if not response.get("LastEvaluatedKey"):
             break
+        params["ExclusiveStartKey"] = response["LastEvaluatedKey"]
 
+    if ARTICLE_INDEX_NAME:
+        return items
     # Summary requests change updatedAt. Break ties between simultaneous
     # arrivals using the same immutable ID order as the frontend.
     items.sort(key=lambda item: item["id"])
     items.sort(key=lambda item: item["createdAt"], reverse=True)
     return items[:limit] if limit > 0 else items
+
+
+def _compact_item(item):
+    """Omit only fields the static client already derives from other fields."""
+    compact = {k: v for k, v in item.items() if v is not None and v != ""}
+    sources = []
+    for original in item["sources"]:
+        source = {k: v for k, v in original.items() if v is not None}
+        if source.get("articleUrl") == source.get("url"):
+            source.pop("articleUrl", None)
+        if source.get("articleTitle") == item["headline"]:
+            source.pop("articleTitle")
+        sources.append(source)
+    compact["sources"] = sources
+    return compact
 
 
 def _find_cluster_record(cluster_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
@@ -529,7 +552,7 @@ def _response(status_code: int, body: Any, *, cache_list: bool = False) -> Dict[
             "Access-Control-Allow-Origin": "*",
             "Cache-Control": "public, max-age=0, s-maxage=30" if cache_list else "no-store",
         },
-        "body": json.dumps(body, ensure_ascii=False),
+        "body": json.dumps(body, ensure_ascii=False, separators=(",", ":")),
     }
 
 
@@ -609,16 +632,19 @@ def handle(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
         return _response(405, {"message": "Method not allowed"})
 
     if not path_segments or path_segments == ["clusters"]:
-        limit_param = event.get("queryStringParameters", {}).get("limit") if event.get("queryStringParameters") else None
+        query = event.get("queryStringParameters") or {}
+        limit_param = query.get("limit")
         try:
             limit = int(limit_param) if limit_param else DEFAULT_LIMIT
         except ValueError:
             limit = DEFAULT_LIMIT
         try:
-            clusters = _scan_clusters(limit)
+            clusters = _list_clusters(limit)
         except Exception as exc:  # pylint: disable=broad-except
             LOGGER.exception("Failed to load clusters: %s", exc)
             return _response(500, {"message": "Failed to load clusters"})
+        if query.get("view") == "compact":
+            clusters = [_compact_item(item) for item in clusters]
         return _response(200, {"clusters": clusters}, cache_list=method == "GET")
 
     if len(path_segments) == 2 and path_segments[0] == "clusters":

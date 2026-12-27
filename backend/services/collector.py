@@ -316,7 +316,9 @@ def collect(event: Dict[str, Any]) -> Dict[str, Any]:
     excerpt = item.pop("rss_excerpt", None)
     feed_entry_body = None
     if not normalized_body or len(normalized_body) < 200:
-        if not excerpt and feed_url:
+        # Scheduled ingestion already parsed the publisher feed once per batch.
+        # A direct request or a missing archive can still require a fresh read.
+        if not excerpt and feed_url and not (event.get("request_context") or {}).get("feed_checked"):
             excerpt = _fetch_feed_entry_text(feed_url, url)
         if excerpt:
             feed_entry_body = excerpt_text(excerpt, item.get("title") or "", url)

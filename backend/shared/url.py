@@ -61,6 +61,8 @@ def ensure_source_link(source_id: str, url: str | None) -> str | None:
     """Ensure source-specific accessibility requirements are applied to article URLs."""
     if not url:
         return url
+    if source_id == "africanews" and url.startswith("http://www.africanews.com/"):
+        return "https://" + url[len("http://"):]
     if source_id != "straits-times":
         return url
     try:

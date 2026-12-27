@@ -266,6 +266,28 @@ def test_optional_feeds_fill_matching_links_and_recover_only_existing_hidden_ite
     assert articles[2]["rss_excerpt"] == "Text 2" and articles[2]["recover_excerpt"]
 
 
+def test_times_excerpts_match_same_publisher_id_across_runs_and_expire(news_db):
+    def entry(path, domain="timesofindia.indiatimes.com", story="1234"):
+        return {"link": f"https://{domain}/{path}/articleshow/{story}.cms", "title": "Headline"}
+
+    sections = {"other-slug": {**entry("world/old-title"), "rss_excerpt": "Publisher excerpt"}}
+    candidates = {"match": entry("world/new-title"), "unrelated": entry("world", story="2345"),
+                  "foreign": entry("world", domain="example.com")}
+    dispatcher._match_times_excerpts(candidates, sections, 1000)
+    assert [item.get("rss_excerpt") for item in candidates.values()] == ["Publisher excerpt", None, None]
+    later = {"later": entry("world/updated-title")}
+    dispatcher._match_times_excerpts(later, {}, 1000 + 21600)
+    assert later["later"].pop("rss_excerpt") == "Publisher excerpt"
+    dispatcher._match_times_excerpts(later, {}, 1000 + 86400)
+    assert "rss_excerpt" not in later["later"]
+
+
+def test_africanews_uses_https_for_feed_articles():
+    item = dispatcher._build_item("africanews", {"link": "http://www.africanews.com/2026/article/"})
+    assert item["link"] == "https://www.africanews.com/2026/article/"
+    assert dispatcher._resolve_feed_url(item["link"], None) == "https://www.africanews.com/feed/rss"
+
+
 def test_skip_images_and_repeated_titles_when_selecting_a_feed_excerpt():
     entries = dispatcher._parse_feed(b'''<rss><channel>
       <item><link>https://example.com/1</link><title>News</title>

@@ -28,6 +28,26 @@ export function useClusterDetails(clusters: ClusterSummary[], activeId: string |
   const [clusterDetails, setClusterDetails] = useState<Record<string, ClusterSummary>>({});
   const starting = useRef(new Set<string>());
 
+  useEffect(() => {
+    // A cached list may lag behind an in-flight request or a completed summary.
+    // Let newer server data take over, including expired summaries.
+    setClusterDetails((previous) => {
+      if (!Object.keys(previous).length) return previous;
+      const current = new Map(normalisedClusters.map((item) => [item.id, item]));
+      const retained = Object.entries(previous).filter(([id, local]) => {
+        const fresh = current.get(id);
+        if (!fresh) return false;
+        if (starting.current.has(id)) return true;
+        if (local.detailStatus === 'pending' && fresh.detailStatus === 'partial') return true;
+        if (local.detailStatus === 'ready' && ['pending', 'partial'].includes(fresh.detailStatus ?? 'partial')) {
+          return !fresh.detailRequestedAt || Date.parse(fresh.detailRequestedAt) <= Date.parse(local.updatedAt);
+        }
+        return Date.parse(fresh.updatedAt) < Date.parse(local.updatedAt);
+      });
+      return Object.fromEntries(retained);
+    });
+  }, [normalisedClusters]);
+
   const update = useCallback((id: string, changes: Partial<ClusterSummary>) => {
     setClusterDetails((prev) => {
       // A page reload can start polling before this tab has ever sent a POST.

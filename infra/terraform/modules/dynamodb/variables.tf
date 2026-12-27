@@ -28,6 +28,15 @@ variable "attributes" {
   }))
 }
 
+variable "global_secondary_indexes" {
+  description = "Secondary indexes with the full item projected."
+  type = map(object({
+    hash_key  = string
+    range_key = string
+  }))
+  default = {}
+}
+
 variable "point_in_time_recovery_enabled" {
   description = "Whether to enable point-in-time recovery."
   type        = bool

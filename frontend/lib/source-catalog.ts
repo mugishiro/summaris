@@ -58,6 +58,13 @@ const SOURCE_CATALOG: Record<string, SourceMetadata> = {
     feedUrl: 'https://timesofindia.indiatimes.com/rssfeedstopstories.cms',
     defaultTopics: ['国際', 'インド'],
   },
+  africanews: {
+    id: 'africanews',
+    name: 'Africanews',
+    url: 'https://www.africanews.com/',
+    feedUrl: 'https://www.africanews.com/feed/rss',
+    defaultTopics: ['国際', 'アフリカ'],
+  },
   'allafrica-latest': {
     id: 'allafrica-latest',
     name: 'AllAfrica Latest',

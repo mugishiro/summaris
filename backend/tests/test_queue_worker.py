@@ -190,7 +190,7 @@ def test_detail_keeps_original_article_expiry(news_db, pipeline, monkeypatch):
     assert news_db.get_item(Key=KEY)["Item"]["expires_at"] == row["expires_at"]
     monkeypatch.setattr(api.time, "time", lambda: now + 3601)
     assert http("GET")[0] == http()[0] == 404
-    assert api._scan_clusters(0) == []
+    assert api._list_clusters(0) == []
 
 
 @pytest.mark.parametrize("metrics, source", [
@@ -203,11 +203,11 @@ def test_body_source_in_list_and_detail(news_db, pipeline, metrics, source):
     news_db.update_item(Key=KEY, UpdateExpression="SET #m = :m",
                         ExpressionAttributeNames={"#m": "metrics"}, ExpressionAttributeValues={":m": metrics})
     if source == "headline_only":
-        assert api._scan_clusters(0) == []
+        assert api._list_clusters(0) == []
         assert http()[0] == http("GET")[0] == 404
         pipeline.invoke.assert_not_called()
     else:
-        assert api._scan_clusters(0)[0]["bodySource"] == source
+        assert api._list_clusters(0)[0]["bodySource"] == source
         assert http("GET")[1]["bodySource"] == source
         assert http()[0] == 202
 
@@ -224,8 +224,8 @@ def test_summary_never_reorders_list_even_with_ties_and_limit(news_db, pipeline)
         })
 
     def check_order():
-        assert [x["id"][-1] for x in api._scan_clusters(0)] == ["b", "c", "a"]
-        assert api._scan_clusters(1)[0]["id"].endswith("b")
+        assert [x["id"][-1] for x in api._list_clusters(0)] == ["b", "c", "a"]
+        assert api._list_clusters(1)[0]["id"].endswith("b")
 
     check_order()
     assert http()[0] == 202
@@ -289,6 +289,8 @@ def test_later_excerpt_restores_visibility_without_moving_article_or_fetching_ag
     assert store.s3_client.put_object.call_args.kwargs["Body"] == b"Publisher text."
     assert http("GET")[1]["bodySource"] == "rss"
     restored = news_db.get_item(Key=KEY)["Item"]
+    assert restored["list_pk"] == "PUBLIC"
+    assert restored["list_sk"].endswith("#" + ID)
     for field in ("title", "created_at", "updated_at", "expires_at", "published_at"):
         assert restored[field] == item[field]
     assert worker.handle(payload, None)["status"] == "superseded"

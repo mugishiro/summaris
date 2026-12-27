@@ -13,7 +13,8 @@ alarm_notification_emails = []
 
 enable_frontend_hosting = false
 
-enable_lambda_deployment = true
+enable_lambda_deployment   = true
+enable_article_index_reads = true
 
 prompt_secret_name = ""
 
@@ -64,6 +65,13 @@ scheduler_sources = [
     schedule_expression = "rate(6 hours)"
     endpoint            = { url = "https://timesofindia.indiatimes.com/rssfeedstopstories.cms" }
     settings            = { max_new_items = 50 }
+  },
+  {
+    id                  = "africanews"
+    name                = "Africanews"
+    schedule_expression = "rate(6 hours)"
+    endpoint            = { url = "https://www.africanews.com/feed/rss" }
+    settings            = { max_new_items = 10 }
   },
   {
     id                  = "allafrica-latest"

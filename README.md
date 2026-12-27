@@ -40,7 +40,20 @@ TEST_CONTENT_API_URL="$(terraform output -raw content_api_url)" \
   npm test --prefix ../../../../frontend
 ```
 
-To translate existing headlines after enabling this setting, run the bounded backfill (omit `--apply` for a dry run):
+For an existing table, set `enable_article_index_reads = false` for the first
+deployment. This creates the index and enables writes while keeping the old
+list available. From the repository root, run the following commands. The
+second one adds only missing index keys, then checks all public IDs and their
+order against the table. Enable index reads and reapply Terraform once they match.
+New, empty tables can use the example settings from the start.
+
+```bash
+table="$(terraform -chdir=infra/terraform/stacks/pipeline output -raw summary_table_name)"
+python3 backend/tools/backfill_article_index.py --table "$table"
+python3 backend/tools/backfill_article_index.py --table "$table" --apply
+```
+
+To translate existing headlines after enabling translation, run the bounded backfill (omit `--apply` for a dry run):
 
 ```bash
 python3 backend/tools/backfill_titles.py \
@@ -63,6 +76,7 @@ GitHub Actions runs backend tests with test credentials, mocked API client tests
 - EL PAIS (every 6 hours)
 - The Straits Times (every 6 hours)
 - The Times of India (every 6 hours, up to 50 articles)
+- [Africanews](https://www.africanews.com/feed/rss) (every 6 hours, up to 10 articles)
 - [AllAfrica Latest](https://allafrica.com/tools/headlines/rdf/latest/headlines.rdf) (every 6 hours)
 
 ## Architecture
@@ -91,7 +105,10 @@ the headline and saves article data in DynamoDB. When neither a body nor a
 usable excerpt is available, the worker keeps private metadata for deduplication.
 An image or a copy of the headline does not count as an excerpt. The dispatcher
 also checks the Times of India publisher's India, World and Most Recent feeds
-for matching URLs. A later excerpt can make a hidden article available after
+for matching URLs. It caches their excerpts by the publisher's numeric story ID
+for up to 24 hours so Top Stories can use text published in an earlier cycle.
+Section feeds cannot add stories by themselves. The worker still attempts to
+read each new article page. A later excerpt can make a hidden article available after
 it is archived, preserving the original collection time and expiry. Transient failures
 are retried through SQS. Invalid messages fail and eventually reach the DLQ.
 Before fetching or translating, the worker conditionally claims the article
@@ -109,9 +126,16 @@ are packaged only inside Queue Worker.
 CloudFront serves the static Next.js 15 export from S3. The entry point is
 `frontend/components/static-news-page.tsx`. CloudFront rewrites
 `/api/cluster/{id}/detail` to `/clusters/{id}/summaries` on API Gateway.
-The Content API scans the short-lived table for lists and uses GetItem for
-individual articles. Successful GET requests to `/api/clusters` are cached
-at CloudFront for up to 30 seconds, separated by the `limit` query parameter.
+The Content API queries the sparse `public-by-acquisition` DynamoDB index
+for lists and uses GetItem for individual articles. The index orders public
+records by inverted acquisition second and ascending ID. Expired entries
+do not count towards the requested limit. A full list reads all visible rows.
+The optional SSR adapter can use the same index via `NEWS_ARTICLE_INDEX_NAME`.
+Successful GET requests to `/api/clusters` are cached at CloudFront for up
+to 30 seconds, separated by `limit` and `view`. The static site requests
+`view=compact` to omit empty fields and duplicate titles and URLs.
+It refreshes every five minutes while visible, catches up on return and
+keeps the last good list on failure. Day filters roll over at local midnight.
 Detail GETs and generation POSTs bypass this cache. The day filters group by
 collection date. All lists use descending collection time with article ID as
 the tie-breaker, including after summary generation. The list shows publication
@@ -142,7 +166,10 @@ polls the open article while visible with delays of 1, 2, 4, 8 and then 10 secon
 
 The production example enables `enable_pipeline_monitor`. EventBridge calls
 the monitor Lambda every hour at minute 45. It checks the public page and
-list API, pending summaries, queue counts and timestamps by source. A stale
+list API, pending summaries, queue counts and timestamps by source.
+Only public records count towards `articles`, `public_count` and the latest
+ingestion time. Unexpired records without usable text appear separately in
+`hidden_count` and `hidden_by_source`. A stale
 feed or ingestion older than 24 hours raises an issue. Undated feeds rely on
 ingestion and check times. Check `feeds[source].stale_on_download` in the
 report to see whether the newest publication was already over 24 hours old

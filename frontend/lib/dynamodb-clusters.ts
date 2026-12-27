@@ -1,7 +1,7 @@
 import 'server-only';
 
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, ScanCommand, type ScanCommandInput } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, QueryCommand, ScanCommand, type ScanCommandInput } from '@aws-sdk/lib-dynamodb';
 
 import { compareByAcquisition } from './cluster-helpers';
 import { ensureStraitsTimesLink } from './article-url';
@@ -12,6 +12,8 @@ const TABLE_NAME =
   process.env.NEWS_SUMMARY_TABLE_NAME ??
   process.env.SUMMARY_TABLE_NAME ??
   '';
+
+const ARTICLE_INDEX = process.env.NEWS_ARTICLE_INDEX_NAME;
 
 const REGION =
   process.env.NEWS_AWS_REGION ??
@@ -25,7 +27,7 @@ const RAW_LIMIT =
 
 const PARSED_LIMIT = Number(RAW_LIMIT);
 const MAX_RESULTS =
-  Number.isFinite(PARSED_LIMIT) && PARSED_LIMIT > 0
+  Number.isSafeInteger(PARSED_LIMIT) && PARSED_LIMIT > 0
     ? PARSED_LIMIT
     : Number.POSITIVE_INFINITY;
 
@@ -308,7 +310,16 @@ export async function fetchDynamoClusters(): Promise<ClusterSummary[]> {
       commandInput.ExclusiveStartKey = lastEvaluatedKey;
     }
 
-    const response = await client.send(new ScanCommand(commandInput));
+    const response = ARTICLE_INDEX
+      ? await client.send(new QueryCommand({
+          ...commandInput,
+          IndexName: ARTICLE_INDEX,
+          KeyConditionExpression: 'list_pk = :public',
+          FilterExpression: 'attribute_not_exists(expires_at) OR expires_at > :now',
+          ExpressionAttributeValues: { ':public': 'PUBLIC', ':now': Math.floor(Date.now() / 1000) },
+          Limit: Number.isFinite(MAX_RESULTS) ? MAX_RESULTS - items.length : undefined,
+        }))
+      : await client.send(new ScanCommand(commandInput));
 
     const records = response.Items as RawSummaryItem[] | undefined;
     if (records) {
@@ -320,10 +331,12 @@ export async function fetchDynamoClusters(): Promise<ClusterSummary[]> {
       }
     }
 
+    if (ARTICLE_INDEX && items.length >= MAX_RESULTS) break;
     lastEvaluatedKey = response.LastEvaluatedKey;
   } while (lastEvaluatedKey);
 
-  // DynamoDB scans have no chronological order. Apply the limit after sorting.
+  if (ARTICLE_INDEX) return items;
+  // During the migration, legacy scans still need sorting before the limit.
   return items.sort(compareByAcquisition).slice(0, MAX_RESULTS);
 }
 

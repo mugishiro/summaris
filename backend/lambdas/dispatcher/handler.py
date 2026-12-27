@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -187,6 +188,42 @@ def _add_entries(candidates, entries, source_id, feed_url, direct, now):
     return latest
 
 
+def _times_story(link):
+    """Only the publisher's numeric story ID is independent of title/slug changes."""
+    url = urlparse(link)
+    if url.hostname == "timesofindia.indiatimes.com" and url.scheme in {"http", "https"}:
+        match = re.search(r"/articleshow/([0-9]+)\.cms$", url.path)
+        if match:
+            return match[1]
+    return None
+
+
+def _match_times_excerpts(candidates, sections, now):
+    # A section can drop an article before it appears in Top Stories. Retain
+    # only publisher excerpts with a stable story number for at most one day.
+    by_story = {story: item for item in sections.values() if (story := _times_story(item["link"]))}
+    pk = "SOURCE#times-of-india"
+    if status_table is not None and by_story:
+        with status_table.batch_writer() as writer:
+            for story, item in by_story.items():
+                published = item.get("published_at")
+                start = int(datetime.fromisoformat(published).timestamp()) if published else now
+                expiry = min(start, now) + 86400
+                if expiry > now:
+                    writer.put_item(Item={"pk": pk, "sk": f"EXCERPT#{story}",
+                                          "text": item["rss_excerpt"], "expires_at": expiry})
+    for item in candidates.values():
+        if item.get("rss_excerpt") or not (story := _times_story(item["link"])):
+            continue
+        text = by_story.get(story, {}).get("rss_excerpt")
+        if not text and status_table is not None:
+            row = status_table.get_item(Key={"pk": pk, "sk": f"EXCERPT#{story}"}).get("Item", {})
+            if row.get("expires_at", 0) > now:
+                text = row.get("text")
+        if text and (cleaned := excerpt_text(text, item["title"], item["link"])):
+            item["rss_excerpt"] = cleaned
+
+
 def _section_excerpts(now):
     sections = {}
     for url in TIMES_SECTION_FEEDS:
@@ -259,7 +296,10 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     pending = backlog.load_deferred(status_table, source_id, now) if checkpoint else {}
     candidates = pending.copy()
     latest = _add_entries(candidates, entries, source_id, feed_url, direct, now)
-    sections = _section_excerpts(now) if source_id == "times-of-india" and checkpoint else {}
+    sections = {}
+    if source_id == "times-of-india" and checkpoint:
+        sections = _section_excerpts(now)
+        _match_times_excerpts(candidates, sections, now)
     new, known = _select_articles(source_id, candidates, sections, now)
     result.update(feed_url=feed_url, duplicates_skipped=len(known))
     selected, overflow = new[:limit], new[limit:]
@@ -268,7 +308,7 @@ def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     for item in selected:
         message = _send_message({
             "source": event["source"], "endpoint": {"url": feed_url}, "item": item,
-            "request_context": {"reason": "ingest", "source_id": source_id},
+            "request_context": {"reason": "ingest", "source_id": source_id, "feed_checked": bool(checkpoint)},
         })
         result.setdefault("queue_message", message)
         result["enqueued"] = True

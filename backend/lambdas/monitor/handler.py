@@ -9,6 +9,8 @@ from collections import Counter
 import boto3
 from botocore.config import Config
 
+from backend.shared.article_index import visibility
+
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
 STATE_KEY = {"pk": "MONITOR", "sk": "PIPELINE"}
@@ -16,7 +18,10 @@ STALE_SECONDS = 24 * 3600
 
 
 def scan_articles(table):
-    params = {"ProjectionExpression": "pk, created_at, detail_status, detail_requested_at, expires_at"}
+    params = {
+        "ProjectionExpression": "pk, sk, created_at, detail_status, detail_requested_at, expires_at, #m.body_unavailable",
+        "ExpressionAttributeNames": {"#m": "metrics"},
+    }
     while True:
         page = table.scan(**params)
         yield from page.get("Items", [])
@@ -38,10 +43,14 @@ def check_pipeline(articles, status, sources, waiting, dlq, now, pending_timeout
         issues.append(f"dlq:{dlq}")
     latest = {}
     counts = Counter()
+    hidden = Counter()
     for row in scan_articles(articles):
-        if row.get("expires_at", now + 1) <= now:
+        state = visibility(row, now)
+        source = row.get("pk", "").removeprefix("SOURCE#")
+        if state == "hidden":
+            hidden[source] += 1
+        if state != "public":
             continue
-        source = row["pk"].removeprefix("SOURCE#")
         latest[source] = max(latest.get(source, 0), int(row.get("created_at", 0)))
         state = row.get("detail_status", "partial")
         if state == "pending" and (not row.get("detail_requested_at") or
@@ -78,7 +87,9 @@ def check_pipeline(articles, status, sources, waiting, dlq, now, pending_timeout
             "stale_on_download": bool(stale and not check_missing and entries and fetched
                                       and now - fetched <= STALE_SECONDS and fetched - published > STALE_SECONDS),
         }
-    return {"issues": issues, "articles": dict(counts), "feeds": feeds, "queue": waiting, "dlq": dlq}
+    return {"issues": issues, "articles": dict(counts), "public_count": sum(counts.values()),
+            "hidden_count": sum(hidden.values()), "hidden_by_source": dict(hidden),
+            "feeds": feeds, "queue": waiting, "dlq": dlq}
 
 
 def check_public_site(base_url):

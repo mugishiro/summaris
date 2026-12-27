@@ -18,6 +18,7 @@ provider "aws" {
 }
 
 locals {
+  article_index_name = "public-by-acquisition"
   project_prefix     = "${var.environment}-${var.project_name}"
   summarizer_arn     = var.enable_lambda_deployment ? module.lambda_summarizer[0].arn : var.summarizer_lambda_arn
   dispatcher_arn     = var.enable_lambda_deployment ? module.lambda_dispatcher[0].arn : var.dispatcher_lambda_arn
@@ -81,8 +82,23 @@ module "summary_table" {
     {
       name = "sk"
       type = "S"
+    },
+    {
+      name = "list_pk"
+      type = "S"
+    },
+    {
+      name = "list_sk"
+      type = "S"
     }
   ]
+
+  global_secondary_indexes = {
+    (local.article_index_name) = {
+      hash_key  = "list_pk"
+      range_key = "list_sk"
+    }
+  }
 
   point_in_time_recovery_enabled = var.enable_table_point_in_time_recovery
 
@@ -479,9 +495,11 @@ module "lambda_content_api" {
   filename         = local.lambda_packages.content_api
   source_code_hash = filebase64sha256(local.lambda_packages.content_api)
   timeout          = 10
+  memory_size      = 512
 
   environment = {
     SUMMARY_TABLE_NAME             = module.summary_table.name
+    ARTICLE_INDEX_NAME             = var.enable_article_index_reads ? local.article_index_name : ""
     WORKER_LAMBDA_ARN              = local.queue_worker_arn
     DETAIL_TTL_SECONDS             = tostring(var.detail_ttl_seconds)
     DETAIL_PENDING_TIMEOUT_SECONDS = tostring(var.detail_pending_timeout_seconds)

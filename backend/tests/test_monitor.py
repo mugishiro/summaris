@@ -13,9 +13,9 @@ URL = "https://example.com/news.xml"
 def test_checks_scan_all_pages_and_ignore_expired_pending():
     articles = Mock()
     articles.scan.side_effect = [
-        {"Items": [{"pk": "SOURCE#old", "expires_at": NOW, "detail_status": "pending"}],
+        {"Items": [{"pk": "SOURCE#old", "sk": "ITEM#1", "expires_at": NOW, "detail_status": "pending"}],
          "LastEvaluatedKey": {"pk": "SOURCE#old"}},
-        {"Items": [{"pk": "SOURCE#bbc", "created_at": NOW - 30, "detail_status": "pending",
+        {"Items": [{"pk": "SOURCE#bbc", "sk": "ITEM#1", "created_at": NOW - 30, "detail_status": "pending",
                     "detail_requested_at": NOW - 1200}]},
     ]
     status = Mock()
@@ -37,7 +37,7 @@ def test_checks_scan_all_pages_and_ignore_expired_pending():
 ])
 def test_monitor_separates_stale_download_from_an_old_checkpoint(fetched, entries, expected):
     articles, status = Mock(), Mock()
-    articles.scan.return_value = {"Items": [{"pk": "SOURCE#example", "created_at": NOW - 300}]}
+    articles.scan.return_value = {"Items": [{"pk": "SOURCE#example", "sk": "ITEM#1", "created_at": NOW - 300}]}
     status.get_item.return_value = {"Item": {
         "checked_at": NOW, "fetched_at": fetched, "entries": entries,
         "latest_published_at": NOW - 26 * 3600, "enqueued": 0,
@@ -47,6 +47,21 @@ def test_monitor_separates_stale_download_from_an_old_checkpoint(fetched, entrie
     assert report["feeds"]["example"]["stale_on_download"] is expected
     assert report["feeds"]["example"]["entries"] == entries
     json.dumps(report)
+
+
+def test_unavailable_body_does_not_mask_a_stalled_public_feed():
+    articles, status = Mock(), Mock()
+    base = {"pk": "SOURCE#bbc", "sk": "ITEM#1", "created_at": NOW - 90000}
+    hidden = {**base, "sk": "ITEM#2", "created_at": NOW, "metrics": {"body_unavailable": 403},
+              "detail_status": "pending"}
+    articles.scan.return_value = {"Items": [base, hidden, {**hidden, "sk": "ITEM#3", "expires_at": NOW}]}
+    status.get_item.return_value = {"Item": {"checked_at": NOW}}
+    report = monitor.check_pipeline(articles, status, {"bbc": URL}, 0, 0, NOW)
+    assert report["issues"] == ["no_ingestion:bbc"]
+    assert report["articles"] == {"partial": 1}
+    assert report["public_count"] == report["hidden_count"] == 1
+    assert report["hidden_by_source"] == {"bbc": 1}
+    assert report["feeds"]["bbc"]["ingested"] == base["created_at"]
 
 
 def test_status_change_recovery_and_persistent_queue(news_db):

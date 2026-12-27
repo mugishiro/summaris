@@ -111,6 +111,9 @@ def test_no_second_feed_read_for_full_body_or_embedded_excerpt(monkeypatch):
     event["item"]["rss_excerpt"] = "<p>RSS article</p>"
     assert collector.collect(event)["article_body"] == "RSS article"
     del event["item"]["rss_excerpt"]
+    event["request_context"]["feed_checked"] = True
+    assert collector.collect(event)["metrics"]["body_unavailable"] == 403
+    del event["request_context"]["feed_checked"]
     monkeypatch.setattr(collector, "_fetch_feed_entry_text", lambda *a: None)
     assert "article_body" not in collector.collect(event)
     event["request_context"]["reason"] = "detail"

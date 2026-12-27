@@ -19,12 +19,13 @@ const article = {
 test.use({ timezoneId: 'Asia/Tokyo', viewport: { width: 375, height: 740 } });
 
 // Run the deployed static export with every API request intercepted locally.
-async function openList(page, items, onDetail) {
+async function openList(page, items, onDetail, onList) {
   const item = items[0];
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
     if (url.origin !== site) return route.abort();
     if (url.pathname === '/api/clusters') {
+      if (onList) return onList(route, url);
       return route.fulfill({ json: { clusters: items } });
     }
     if (url.pathname === '/api/cluster/' + item.id + '/detail') {
@@ -43,6 +44,74 @@ async function openArticle(page, changes, onDetail) {
   await page.getByText(title, { exact: true }).click();
   return page.locator('article');
 }
+
+test('local midnight moves articles to yesterday before the next fetch', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-01-04T14:59:30Z') });
+  const item = { ...article, createdAt: '2026-01-04T14:00:00Z' };
+  let calls = 0;
+  await openList(page, [item], null, (route) => {
+    calls++;
+    return route.fulfill({ json: { clusters: [item] } });
+  });
+  await expect(page.getByText(title)).toBeVisible();
+  await page.clock.fastForward(31000);
+  await expect(page.getByText('今日の記事はありません。')).toBeVisible();
+  await page.getByRole('button', { name: '昨日', exact: true }).click();
+  await expect(page.getByText(title)).toBeVisible();
+  expect(calls).toBe(1);
+});
+
+test('auto refresh preserves the filter, open summary and last good list after an error', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-01-04T04:00:00Z') });
+  const item = { ...article, createdAt: '2026-01-04T00:00:00Z', updatedAt: '2026-01-04T00:00:00Z',
+    sources: [{ id: 'africanews', name: 'Africanews', url: original }] };
+  const next = { ...item, id: 'new', createdAt: '2026-01-04T04:01:00Z', headlineJa: '更新後の記事' };
+  const another = { ...article, headlineJa: '別の地域', id: 'other', createdAt: item.createdAt };
+  let calls = 0;
+  const complete = { ...item, detailStatus: 'ready', updatedAt: '2026-01-04T04:00:30Z', summaryLong: '生成結果です。' };
+  await openList(page, [item], (route) => route.fulfill({ json: { cluster: complete } }), (route, url) => {
+    expect(url.searchParams.get('view')).toBe('compact');
+    calls++;
+    if (calls === 2) return route.fulfill({ status: 503 });
+    return route.fulfill({ json: { clusters: calls === 1 ? [item] : [item, next, another] } });
+  });
+  await page.getByRole('button', { name: 'アフリカ' }).click();
+  await page.getByText(title, { exact: true }).click();
+  await page.getByRole('button', { name: '要約を生成' }).click();
+  await expect(page.getByText('生成結果です。')).toBeVisible();
+  await page.clock.fastForward(301000);
+  await expect(page.getByText(/前回の一覧/)).toBeAttached();
+  await expect(page.getByText('生成結果です。')).toBeVisible();
+  await page.clock.fastForward(301000);
+  await expect(page.getByText('更新後の記事')).toBeAttached();
+  await expect(page.getByText('生成結果です。')).toBeVisible();
+  await page.getByRole('button', { name: '閉じる' }).click();
+  await expect(page.locator('li button .font-semibold')).toHaveText(['更新後の記事', title]);
+  await expect(page.getByText(/前回の一覧/)).toHaveCount(0);
+  expect(calls).toBe(3);
+});
+
+test('background tab waits until visible and refreshes once on return', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-01-04T04:00:00Z') });
+  const item = { ...article, createdAt: '2026-01-04T00:00:00Z' };
+  let calls = 0;
+  await openList(page, [item], null, (route) => {
+    calls++;
+    return route.fulfill({ json: { clusters: [{ ...item, headlineJa: title + calls }] } });
+  });
+  const setHidden = (hidden) => page.evaluate((value) => {
+    Object.defineProperty(document, 'hidden', { value, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+  await expect(page.getByText(title + '1')).toBeVisible();
+  await setHidden(true);
+  await page.clock.fastForward(900000);
+  expect(calls).toBe(1);
+  await setHidden(false);
+  await setHidden(false);
+  await expect(page.getByText(title + '2')).toBeVisible();
+  expect(calls).toBe(2);
+});
 
 test('expired while pending after reload preserves the article and list', async ({ page }) => {
   const dialog = await openArticle(page, { detailStatus: 'pending' }, (route) =>

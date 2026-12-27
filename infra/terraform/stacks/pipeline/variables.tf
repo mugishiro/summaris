@@ -1,3 +1,9 @@
+variable "enable_article_index_reads" {
+  description = "Read public articles via the acquisition index after the existing rows are backfilled."
+  type        = bool
+  default     = false
+}
+
 variable "environment" {
   description = "Deployment environment (dev only)"
   type        = string

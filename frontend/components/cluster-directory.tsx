@@ -44,7 +44,7 @@ const SOURCE_CATEGORY_SETS: Record<SourceCategory, ReadonlySet<string>> = {
   europe: new Set(['bbc-world', 'dw-world', 'el-pais']),
   'middle-east': new Set(['al-jazeera-english']),
   asia: new Set(['straits-times', 'times-of-india']),
-  africa: new Set(['allafrica-latest']),
+  africa: new Set(['allafrica-latest', 'africanews']),
 };
 
 const VIEW_OPTIONS: ViewOption[] = [
@@ -57,7 +57,35 @@ type Props = {
   clusters: ClusterSummary[];
 };
 
+function localMidnight() {
+  return new Date().setHours(0, 0, 0, 0);
+}
+
+function useToday() {
+  const [today, setToday] = useState(localMidnight);
+  useEffect(() => {
+    let timer: number;
+    const sync = () => {
+      window.clearTimeout(timer);
+      if (document.hidden) return;
+      setToday(localMidnight());
+      const next = new Date().setHours(24, 0, 0, 0);
+      timer = window.setTimeout(sync, next - Date.now());
+    };
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    window.addEventListener('pageshow', sync);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', sync);
+      window.removeEventListener('pageshow', sync);
+    };
+  }, []);
+  return today;
+}
+
 export function ClusterDirectory({ clusters }: Props) {
+  const today = useToday();
   const [activeClusterId, setActiveClusterId] = useState<string | null>(null);
   const { normalisedClusters, clusterDetails, ensureDetailSummary, getDetailState } =
     useClusterDetails(clusters, activeClusterId);
@@ -89,8 +117,7 @@ export function ClusterDirectory({ clusters }: Props) {
   }, [filteredClusters]);
 
   const [todayClustersBySource, yesterdayClustersBySource] = useMemo(() => {
-    const day = new Date();
-    const today = day.setHours(0, 0, 0, 0);
+    const day = new Date(today);
     const tomorrow = day.setDate(day.getDate() + 1);
     const yesterday = day.setDate(day.getDate() - 2);
     const groupBetween = (start: number, end: number) =>
@@ -99,7 +126,7 @@ export function ClusterDirectory({ clusters }: Props) {
         return acquired >= start && acquired < end;
       }));
     return [groupBetween(today, tomorrow), groupBetween(yesterday, today)];
-  }, [latestClusters]);
+  }, [latestClusters, today]);
 
   const activeCluster = activeClusterId
     ? clusterDetails[activeClusterId] ?? baseClusterMap.get(activeClusterId) ?? null
