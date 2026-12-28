@@ -395,7 +395,7 @@ module "lambda_summarizer" {
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
   filename         = local.lambda_packages.summarizer
-  source_code_hash = filebase64sha256(local.lambda_packages.summarizer)
+  source_code_hash = var.enable_github_deploy ? null : filebase64sha256(local.lambda_packages.summarizer)
   timeout          = 180
 
   environment = {
@@ -431,7 +431,7 @@ module "lambda_dispatcher" {
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
   filename         = local.lambda_packages.dispatcher
-  source_code_hash = filebase64sha256(local.lambda_packages.dispatcher)
+  source_code_hash = var.enable_github_deploy ? null : filebase64sha256(local.lambda_packages.dispatcher)
   timeout          = 55
 
   environment = {
@@ -452,7 +452,7 @@ module "lambda_queue_worker" {
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
   filename         = local.lambda_packages.queue_worker
-  source_code_hash = filebase64sha256(local.lambda_packages.queue_worker)
+  source_code_hash = var.enable_github_deploy ? null : filebase64sha256(local.lambda_packages.queue_worker)
   timeout          = 240
 
   environment = {
@@ -484,7 +484,7 @@ module "lambda_content_api" {
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
   filename         = local.lambda_packages.content_api
-  source_code_hash = filebase64sha256(local.lambda_packages.content_api)
+  source_code_hash = var.enable_github_deploy ? null : filebase64sha256(local.lambda_packages.content_api)
   timeout          = 10
   memory_size      = 512
 

@@ -1,0 +1,74 @@
+name: Publish tested artifacts
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+    secrets:
+      account:
+        required: true
+
+permissions: {}
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'mugishiro/summaris' &&
+      github.workflow_ref == 'mugishiro/summaris/.github/workflows/deploy.yml@refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Require successful main CI and secret scan for the selected commit
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-checks.sh
+      - name: Download the tested static site
+        if: inputs.target != 'backend'
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: frontend-static
+          path: dist/frontend
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.gate.outputs.run_id }}
+      - name: Download the tested Lambda packages
+        if: inputs.target != 'frontend'
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: lambda-packages
+          path: dist
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.gate.outputs.run_id }}
+      - name: Resolve the production role
+        env:
+          ACCOUNT: ${{ secrets.account }}
+        run: |
+          [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "::error::Set AWS_ACCOUNT_ID or supply a 12-digit account ID."; exit 1; }
+          echo "::add-mask::$ACCOUNT"
+      - name: Obtain short-lived production credentials
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
+        with:
+          aws-region: ap-northeast-1
+          role-to-assume: arn:aws:iam::${{ secrets.account }}:role/prod-news-github-deploy
+          role-session-name: summaris-${{ github.run_id }}
+          role-duration-seconds: 1800
+          mask-aws-account-id: true
+      - name: Recheck the main branch and CI after downloading artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_RUN: ${{ steps.gate.outputs.run_id }}
+        run: bash scripts/release-checks.sh
+      - name: Publish and verify
+        env:
+          TARGET: ${{ inputs.target }}
+        run: bash scripts/publish.sh "$TARGET"

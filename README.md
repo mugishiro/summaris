@@ -1,6 +1,60 @@
 # World News Digest
 This web service periodically collects articles from major global news sites and displays them. Readers can request Japanese summaries when article text or a feed excerpt is available.
 
+## ローカルで開発する
+
+Node.js 22 を使い、リポジトリのルートから実行します。初回と依存関係を更新したときに `npm ci` が必要です。
+
+```bash
+npm ci --prefix frontend
+npm run dev --prefix frontend
+```
+
+[localhost:3000](http://localhost:3000) にサンプル記事が表示されます。
+「取得順」でコメ価格の記事を開き「要約を生成」を押すと、生成中の表示を経てサンプル要約が表示されます。
+開発サーバーを再起動すると初期状態に戻ります。`next dev` は既存の `.env.local` に本番の
+API やテーブルが設定されていても、記事の一覧・詳細・要約にローカルデータだけを使います。
+AWS の開発用環境は不要です。実際の公開用ビルドは `npm run build:static --prefix frontend` で確認できます。
+
+## テストと本番配信
+
+1. 作業ブランチから `main` へ Pull Request を作ると、自動テストとシークレット検査が走ります。
+2. マージ後、配信する `main` のコミットで **CI** と **secret-scan** が両方成功するまで待ちます。
+   CI はテスト済みの静的サイトと Lambda の ZIP を7日間保存します。
+3. [Deploy production](https://github.com/mugishiro/summaris/actions/workflows/deploy.yml) で
+   **Run workflow** を開き、ブランチに `main` を選びます。初回は `check` で接続を確認します。
+4. 配信対象を選んで **Run workflow** を実行すると、その操作が本番反映の承認になります。
+   自動で配信されるのは選んだ範囲だけです。`main` への push だけでは本番は変わりません。
+
+| 選択肢 | 実行内容 |
+| --- | --- |
+| `check` | 認証、配信先、成果物、Lambda の差分、一覧 API を確認。書き込みなし |
+| `frontend` | 静的サイトを S3 へ配信し、CloudFront 更新後の HTML と一覧 API を確認 |
+| `backend` | 5つの Lambda のうち ZIP が異なるものだけを更新し、コードの一致と一覧 API を確認 |
+| `all` | Lambda、静的サイトの順で両方を配信 |
+
+初回にリポジトリの [Actions secrets](https://github.com/mugishiro/summaris/settings/secrets/actions)
+に `AWS_ACCOUNT_ID` を登録すると、以後の入力を省けます。値は本番の12桁のアカウント ID です。
+未登録なら実行時に ID を指定できます。手動入力欄には秘密情報を入れないでください。
+認証には GitHub OIDC を使います。AWS アクセスキーの登録は不要です。
+
+古いコミット、検査失敗、期限切れの成果物は配信できません。期限切れの場合は、対象の
+`main` push の CI で **Re-run all jobs** を実行してから配信します。
+途中で失敗した場合はログで更新済みの範囲を確認してください。自動ロールバックはありません。
+修正または revert を `main` に反映してテスト後に再配信できます。
+
+### AWS 管理者向け
+
+このリポジトリの本番では `prod.tfvars` で `enable_github_deploy = true` を設定し、
+Terraform が OIDC プロバイダーと配信専用ロールを管理します。同じ AWS アカウントに GitHub の
+プロバイダーが既にある場合、**初回構築時**にその ARN を `github_oidc_provider_arn` に指定します。
+信頼先をこのリポジトリの ID と `main` の `release.yml` に限定しています。
+他のリポジトリやアカウントで使う際は既定の無効設定を維持してください。
+
+有効時は Terraform が関数の初回作成と設定変更を担当し、以降のコード更新は上記の配信処理が担当します。
+インフラの変更は従来どおりローカルで Terraform の全体プランを確認して反映します。
+既存環境の `prod.tfvars` をサンプルで上書きしないでください。以下は新規構築向けの手順です。
+
 ## Low-cost public deployment
 
 The production example uses a private S3 bucket and CloudFront's HTTPS domain for the frontend. It does not require Amplify, GitHub authentication, a custom domain, or Cloudflare credentials. Each source is polled every six hours. Foreign-language headlines are translated into Japanese with Amazon Nova Lite on Amazon Bedrock during ingestion and saved with the original title. Unchanged headlines reuse the saved translation. Translation attempts are capped at 700 per UTC day independently of summaries. Oversized inputs and unfinished model responses are rejected. Japanese summaries use Amazon Nova Micro only when requested and are cached for up to 48 hours, until the article expires. Summary generation attempts are capped at 100 per UTC day across the site (resets at 09:00 Japan time). AWS usage charges still apply.

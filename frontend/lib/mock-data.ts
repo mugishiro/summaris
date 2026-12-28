@@ -77,6 +77,30 @@ export const mockClusters: ClusterSummary[] = [
   }
 ];
 
+// Next dev compiles the list and the API route separately. Share the request
+// time across both handlers until the local server restarts.
+const local = globalThis as typeof globalThis & { newsMockRequests?: Map<string, number> };
+
+export function requestMockSummary(id: string) {
+  if (process.env.NODE_ENV !== 'development') throw new Error('Development only');
+  const article = mockClusters.find((item) => item.id === id);
+  if (!article) return null;
+  if (article.detailStatus !== 'partial') return article;
+  const requests = (local.newsMockRequests ??= new Map());
+  if (!requests.has(id)) requests.set(id, Date.now());
+  return mockStatus(article);
+}
+
+function mockStatus(article: ClusterSummary): ClusterSummary {
+  if (article.detailStatus !== 'partial') return article;
+  const requested = local.newsMockRequests?.get(article.id);
+  if (requested === undefined) return { ...article, summaryLong: '' };
+  const ready = requested + 1500;
+  return Date.now() < ready
+    ? { ...article, detailStatus: 'pending', summaryLong: '', detailRequestedAt: new Date(requested).toISOString() }
+    : { ...article, detailStatus: 'ready', detailReadyAt: new Date(ready).toISOString() };
+}
+
 export async function fetchMockClusters(): Promise<ClusterSummary[]> {
-  return mockClusters;
+  return mockClusters.map(mockStatus);
 }

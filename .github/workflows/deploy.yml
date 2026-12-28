@@ -1,0 +1,38 @@
+name: Deploy production
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "配信対象（check は接続と変更予定の確認のみ）"
+        required: true
+        type: choice
+        default: check
+        options:
+          - check
+          - frontend
+          - backend
+          - all
+      account_id:
+        description: "AWS アカウント ID 12桁（AWS_ACCOUNT_ID 設定済みなら空欄。アクセスキーは入力しない）"
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'mugishiro/summaris' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/release.yml
+    with:
+      target: ${{ inputs.target }}
+    secrets:
+      account: ${{ secrets.AWS_ACCOUNT_ID || vars.AWS_ACCOUNT_ID || inputs.account_id }}

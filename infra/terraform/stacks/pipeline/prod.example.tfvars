@@ -16,6 +16,9 @@ enable_frontend_hosting = false
 enable_lambda_deployment   = true
 enable_article_index_reads = true
 
+# Keep disabled for other deployments. This explicitly trusts mugishiro/summaris on GitHub.
+enable_github_deploy = false
+
 prompt_secret_name = ""
 
 enable_raw_archive_lifecycle   = true

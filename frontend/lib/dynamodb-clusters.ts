@@ -8,10 +8,9 @@ import { ensureStraitsTimesLink } from './article-url';
 import type { ClusterSummary } from './types';
 import { getSourceMetadata } from './source-catalog';
 
-const TABLE_NAME =
-  process.env.NEWS_SUMMARY_TABLE_NAME ??
-  process.env.SUMMARY_TABLE_NAME ??
-  '';
+const TABLE_NAME = process.env.NODE_ENV === 'development'
+  ? ''
+  : process.env.NEWS_SUMMARY_TABLE_NAME ?? process.env.SUMMARY_TABLE_NAME ?? '';
 
 const ARTICLE_INDEX = process.env.NEWS_ARTICLE_INDEX_NAME;
 

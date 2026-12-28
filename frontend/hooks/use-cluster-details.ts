@@ -55,7 +55,9 @@ export function useClusterDetails(clusters: ClusterSummary[]) {
     rememberSummary(id);
     update(pending(cluster));
     try {
-      const result = await requestDetail(id, 'POST', AbortSignal.timeout(15000));
+      // Next dev compiles the API route on the first click.
+      const timeout = process.env.NODE_ENV === 'development' ? 60000 : 15000;
+      const result = await requestDetail(id, 'POST', AbortSignal.timeout(timeout));
       update(result ?? { ...cluster, detailStatus: 'failed', detailFailureReason: 'expired' });
     } catch {
       update({ ...cluster, detailStatus: 'failed', detailFailureReason: 'request_failed' });

@@ -8,10 +8,10 @@ import {
 } from '../schemas';
 import { ClusterDataError } from '../errors';
 
-const API_BASE_URL =
-  process.env.NEWS_API_BASE_URL ||
-  process.env.NEXT_PUBLIC_API_BASE_URL ||
-  '';
+// next dev may inherit the deployed endpoint from an existing .env.local.
+const API_BASE_URL = process.env.NODE_ENV === 'development'
+  ? ''
+  : process.env.NEWS_API_BASE_URL || process.env.NEXT_PUBLIC_API_BASE_URL || '';
 
 const CLUSTERS_ENDPOINT =
   process.env.NEWS_API_CLUSTERS_ENDPOINT ?? '/clusters';

@@ -73,7 +73,7 @@ module "lambda_monitor" {
   function_name    = local.monitor_name
   role_arn         = aws_iam_role.monitor[0].arn
   filename         = local.lambda_packages.monitor
-  source_code_hash = filebase64sha256(local.lambda_packages.monitor)
+  source_code_hash = var.enable_github_deploy ? null : filebase64sha256(local.lambda_packages.monitor)
   timeout          = 90
   memory_size      = 256
   environment = {
