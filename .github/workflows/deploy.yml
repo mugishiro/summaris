@@ -1,6 +1,10 @@
 name: Deploy production
 
 on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       target:
@@ -20,19 +24,26 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: production
-  cancel-in-progress: false
-
 jobs:
   release:
-    if: github.repository == 'mugishiro/summaris' && github.ref == 'refs/heads/main'
+    # A workflow_run may also originate from a pull request or a fork.
+    # Never pass production credentials or download artifacts for those runs.
+    if: >-
+      github.repository == 'mugishiro/summaris' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_sha == github.sha &&
+       github.event.workflow_run.conclusion == 'success'))
     permissions:
       contents: read
       actions: read
       id-token: write
     uses: ./.github/workflows/release.yml
     with:
-      target: ${{ inputs.target }}
+      target: ${{ github.event_name == 'workflow_run' && 'all' || inputs.target }}
     secrets:
       account: ${{ secrets.AWS_ACCOUNT_ID || vars.AWS_ACCOUNT_ID || inputs.account_id }}

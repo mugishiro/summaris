@@ -2,8 +2,7 @@
 # Only artifacts from the exact main push can be released.
 set -euo pipefail
 
-[[ "$GITHUB_REPOSITORY" == "mugishiro/summaris" && "$GITHUB_REF" == refs/heads/main &&
-   "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+source "$(dirname "${BASH_SOURCE[0]}")/release-context.sh"
 repo="repos/$GITHUB_REPOSITORY"
 head=$(gh api "$repo/git/ref/heads/main" --jq '.object.sha')
 if [[ "$head" != "$GITHUB_SHA" ]]; then
@@ -13,7 +12,19 @@ fi
 
 for file in ci.yml secret-scan.yml; do
   path="$repo/actions/workflows/$file/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1"
-  run=$(gh api "$path" --jq '.workflow_runs[0]')
+  # Secret scanning runs independently and can finish after the build.
+  for attempt in {1..30}; do
+    run=$(gh api "$path" --jq '.workflow_runs[0]')
+    if [[ "$file" != secret-scan.yml || "$GITHUB_EVENT_NAME" != workflow_run ]] ||
+       [[ "$(jq -r '.status // empty' <<< "$run")" == completed ]]; then
+      break
+    fi
+    if [[ "$attempt" == 30 ]]; then
+      echo "::error::Timed out waiting for the secret scan."
+      exit 1
+    fi
+    sleep 10
+  done
   if ! jq -e --arg sha "$GITHUB_SHA" '
       .head_sha == $sha and .event == "push" and .head_branch == "main" and
       .status == "completed" and .conclusion == "success" and (.id | type == "number")

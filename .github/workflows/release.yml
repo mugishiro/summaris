@@ -15,18 +15,29 @@ permissions: {}
 jobs:
   publish:
     if: >-
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run') &&
+      github.ref == 'refs/heads/main' &&
       github.repository == 'mugishiro/summaris' &&
       github.workflow_ref == 'mugishiro/summaris/.github/workflows/deploy.yml@refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    concurrency:
+      group: production
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
       id-token: write
     steps:
+      - name: Validate the production account
+        env:
+          ACCOUNT: ${{ secrets.account }}
+        run: |
+          [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "::error::Set AWS_ACCOUNT_ID in repository Actions secrets."; exit 1; }
+          echo "::add-mask::$ACCOUNT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Require successful main CI and secret scan for the selected commit
         id: gate
@@ -49,12 +60,6 @@ jobs:
           path: dist
           github-token: ${{ github.token }}
           run-id: ${{ steps.gate.outputs.run_id }}
-      - name: Resolve the production role
-        env:
-          ACCOUNT: ${{ secrets.account }}
-        run: |
-          [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "::error::Set AWS_ACCOUNT_ID or supply a 12-digit account ID."; exit 1; }
-          echo "::add-mask::$ACCOUNT"
       - name: Obtain short-lived production credentials
         uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
         with:
@@ -63,12 +68,17 @@ jobs:
           role-session-name: summaris-${{ github.run_id }}
           role-duration-seconds: 1800
           mask-aws-account-id: true
-      - name: Recheck the main branch and CI after downloading artifacts
+      - name: Verify production access and artifacts without writes
+        if: inputs.target == 'all' || inputs.target == 'check'
+        run: bash scripts/publish.sh check
+      - name: Recheck the main branch and CI immediately before publishing
+        if: inputs.target != 'check'
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_RUN: ${{ steps.gate.outputs.run_id }}
         run: bash scripts/release-checks.sh
       - name: Publish and verify
+        if: inputs.target != 'check'
         env:
           TARGET: ${{ inputs.target }}
         run: bash scripts/publish.sh "$TARGET"

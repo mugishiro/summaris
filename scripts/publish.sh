@@ -4,8 +4,8 @@ set -euo pipefail
 export AWS_PAGER=""
 target=${1:-check}
 case "$target" in check|frontend|backend|all) ;; *) exit 2 ;; esac
-[[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
-[[ "$GITHUB_REPOSITORY" == mugishiro/summaris && "$AWS_REGION" == ap-northeast-1 ]]
+source "$(dirname "${BASH_SOURCE[0]}")/release-context.sh"
+[[ "$AWS_REGION" == ap-northeast-1 ]]
 identity=$(aws sts get-caller-identity --query Arn --output text)
 [[ "$identity" =~ ^arn:aws:sts::([0-9]{12}):assumed-role/prod-news-github-deploy/summaris-[0-9]+$ ]]
 bucket="s3://prod-news-frontend-${BASH_REMATCH[1]}"

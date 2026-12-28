@@ -1,5 +1,6 @@
 """Exercise the same scripts as Actions without GitHub or AWS credentials."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -22,11 +23,16 @@ case "$2" in
   */git/ref/heads/main) echo "${HEAD_SHA:-$GITHUB_SHA}" ;;
   */actions/workflows/*)
     result=success
+    if [[ "$2" == *"secret-scan.yml"* && -n "${SLOW_SCAN:-}" && ! -f waited ]]; then
+      echo '{"status":"in_progress"}'
+      exit
+    fi
     if [[ "$2" == *"${FAIL_WORKFLOW:-none}"* ]]; then result=failure; fi
     echo "{\"id\":42,\"head_sha\":\"$GITHUB_SHA\",\"head_branch\":\"main\",\"event\":\"push\",\"status\":\"completed\",\"conclusion\":\"$result\"}" ;;
   *) exit 1 ;;
 esac
 ''')
+    stub("sleep", "touch waited")
     stub("aws", r'''
 case "$1 $2" in
   'sts get-caller-identity') echo arn:aws:sts::123456789012:assumed-role/prod-news-github-deploy/summaris-1 ;;
@@ -77,6 +83,49 @@ def test_only_current_green_main_push_is_eligible(runner, tmp_path):
                    dict(FAIL_WORKFLOW="secret-scan.yml"), dict(EXPECTED_RUN="999"),
                    dict(GITHUB_REF="refs/heads/dev"), dict(GITHUB_EVENT_NAME="pull_request")):
         runner("release-checks.sh", success=False, **change)
+
+
+@pytest.fixture
+def workflow_run(tmp_path):
+    def event(**overrides):
+        run = dict(id=42, head_sha="a" * 40, head_branch="main", event="push",
+                   head_repository={"full_name": "mugishiro/summaris"},
+                   path=".github/workflows/ci.yml", conclusion="success")
+        path = tmp_path / "event.json"
+        path.write_text(json.dumps({"workflow_run": {**run, **overrides}}))
+        return {"GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": str(path)}
+
+    return event
+
+
+def test_main_release_waits_for_scan_and_publishes_consumers_first(runner, workflow_run):
+    event = workflow_run()
+    calls = runner("release-checks.sh", SLOW_SCAN="1", **event)
+    assert calls.count("secret-scan.yml") == 2
+    runner("release-checks.sh", FAIL_WORKFLOW="secret-scan.yml", success=False, **event)
+    runner("release-checks.sh", EXPECTED_RUN="99", success=False, **event)
+    runner("release-checks.sh", HEAD_SHA="b" * 40, success=False, **event)
+    preview = runner("publish.sh", "check", **event)
+    assert "update-function-code" not in preview and "s3 cp" not in preview
+    published = runner("publish.sh", "all", **event)
+    assert published.count("update-function-code") == 5
+    assert published.index("update-function-code") < published.index("s3 sync")
+    assert "wait invalidation-completed" in published
+
+
+@pytest.mark.parametrize("change", [
+    {"event": "pull_request"}, {"event": "workflow_dispatch"}, {"head_branch": "feature/demo"},
+    {"head_repository": {"full_name": "another/summaris"}}, {"path": ".github/workflows/fake.yml"},
+    {"head_sha": "b" * 40}, {"conclusion": "failure"}, {"conclusion": "cancelled"},
+])
+def test_untrusted_runs_are_rejected_before_any_api_call(runner, workflow_run, change):
+    event = workflow_run(**change)
+    assert not runner("release-checks.sh", success=False, **event)
+    assert not runner("publish.sh", "all", success=False, **event)
+
+
+def test_ci_run_must_match_triggering_event(runner, workflow_run):
+    runner("release-checks.sh", success=False, **workflow_run(id=100))
 
 
 def test_check_is_read_only_and_frontend_publishes_html_last(runner):

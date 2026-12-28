@@ -18,13 +18,26 @@ AWS の開発用環境は不要です。実際の公開用ビルドは `npm run 
 
 ## テストと本番配信
 
-1. 作業ブランチから `main` へ Pull Request を作ると、自動テストとシークレット検査が走ります。
-2. マージ後、配信する `main` のコミットで **CI** と **secret-scan** が両方成功するまで待ちます。
-   CI はテスト済みの静的サイトと Lambda の ZIP を7日間保存します。
-3. [Deploy production](https://github.com/mugishiro/summaris/actions/workflows/deploy.yml) で
-   **Run workflow** を開き、ブランチに `main` を選びます。初回は `check` で接続を確認します。
-4. 配信対象を選んで **Run workflow** を実行すると、その操作が本番反映の承認になります。
-   自動で配信されるのは選んだ範囲だけです。`main` への push だけでは本番は変わりません。
+1. 作業ブランチへの push と `main` 向けの Pull Request で、自動テストとシークレット検査が走ります。
+   この段階では本番は変わりません。
+2. **`main` へのマージまたは直接 push が本番配信の開始条件です。** 対象コミットの
+   **CI** と **secret-scan** が両方成功すると、
+   [Deploy production](https://github.com/mugishiro/summaris/actions/workflows/deploy.yml) が自動で動きます。
+3. 配信前に AWS への接続、配信ファイル、一覧 API を読み取り専用で確認します。
+   最新の `main` と検査済みのコミットが一致する場合に、変更のある Lambda のコード、
+   静的サイトの順に配信し、公開ページと一覧 API を確認します。追加の承認操作はありません。
+
+Terraform の自動実行は書式と構成の検証までです。インフラは管理者が手動で反映します。
+新しいリソースや環境変数をアプリが必要とする場合は、互換性のあるインフラ変更を先に反映してください。
+
+自動配信にはリポジトリの [Actions secrets](https://github.com/mugishiro/summaris/settings/secrets/actions)
+に `AWS_ACCOUNT_ID` を登録します。値は本番の12桁のアカウント ID です。
+同名の Actions variable も利用できます。認証には GitHub OIDC を使い、AWS アクセスキーは保存しません。
+
+### 接続確認と手動での再配信
+
+**Deploy production** の **Run workflow** から `main` と対象を選びます。
+未登録のアカウント ID を手動で指定しても、その回だけ有効です。入力欄には秘密情報を入れないでください。
 
 | 選択肢 | 実行内容 |
 | --- | --- |
@@ -33,13 +46,8 @@ AWS の開発用環境は不要です。実際の公開用ビルドは `npm run 
 | `backend` | 5つの Lambda のうち ZIP が異なるものだけを更新し、コードの一致と一覧 API を確認 |
 | `all` | Lambda、静的サイトの順で両方を配信 |
 
-初回にリポジトリの [Actions secrets](https://github.com/mugishiro/summaris/settings/secrets/actions)
-に `AWS_ACCOUNT_ID` を登録すると、以後の入力を省けます。値は本番の12桁のアカウント ID です。
-未登録なら実行時に ID を指定できます。手動入力欄には秘密情報を入れないでください。
-認証には GitHub OIDC を使います。AWS アクセスキーの登録は不要です。
-
-古いコミット、検査失敗、期限切れの成果物は配信できません。期限切れの場合は、対象の
-`main` push の CI で **Re-run all jobs** を実行してから配信します。
+古いコミット、検査失敗、期限切れの成果物は配信できません。CI の成果物は7日間保存されます。
+期限切れの場合は、最新の `main` push の CI で **Re-run all jobs** を実行すると、成功後に自動配信されます。
 途中で失敗した場合はログで更新済みの範囲を確認してください。自動ロールバックはありません。
 修正または revert を `main` に反映してテスト後に再配信できます。
 
