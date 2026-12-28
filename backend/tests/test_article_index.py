@@ -67,10 +67,10 @@ def test_visibility_and_compact_view_follow_ingestion(indexed):
     payload = {"source": {"id": "africanews"}, "item": {
         "id": "africanews-1", "title": "Test Title", "link": "https://www.africanews.com/story/"
     }, "request_context": {"reason": "ingest"}, "metrics": {"body_unavailable": 403}}
-    postprocess.put_summary(payload)
+    postprocess.put_article(payload)
     assert api._list_clusters(1) == []
     payload["metrics"] = {"fallback": "rss"}
-    postprocess.put_summary(payload)
+    postprocess.put_article(payload)
     event = {"requestContext": {"http": {"method": "GET", "path": "/clusters"}}}
     full = json.loads(api.handle(event, None)["body"])["clusters"][0]
     event["queryStringParameters"] = {"view": "compact"}
@@ -81,6 +81,6 @@ def test_visibility_and_compact_view_follow_ingestion(indexed):
     assert compact["createdAt"] == full["createdAt"]
     assert compact["bodySource"] == "rss"
     payload["metrics"] = {"body_unavailable": 403}
-    postprocess.put_summary(payload)
+    postprocess.put_article(payload)
     assert indexed.scan()["Items"][0].get("list_pk") is None
     assert api._list_clusters(0) == []

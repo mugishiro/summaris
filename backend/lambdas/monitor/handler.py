@@ -37,10 +37,12 @@ def queue_size(sqs, url):
     return sum(int(attrs.get(key, 0)) for key in names)
 
 
-def check_pipeline(articles, status, sources, waiting, dlq, now, pending_timeout=900):
+def check_pipeline(articles, status, sources, waiting, dlq, now, pending_timeout=900, *, dispatcher_dlq=0):
     issues = []
     if dlq:
         issues.append(f"dlq:{dlq}")
+    if dispatcher_dlq:
+        issues.append(f"dispatcher_dlq:{dispatcher_dlq}")
     latest = {}
     counts = Counter()
     hidden = Counter()
@@ -89,7 +91,7 @@ def check_pipeline(articles, status, sources, waiting, dlq, now, pending_timeout
         }
     return {"issues": issues, "articles": dict(counts), "public_count": sum(counts.values()),
             "hidden_count": sum(hidden.values()), "hidden_by_source": dict(hidden),
-            "feeds": feeds, "queue": waiting, "dlq": dlq}
+            "feeds": feeds, "queue": waiting, "dlq": dlq, "dispatcher_dlq": dispatcher_dlq}
 
 
 def check_public_site(base_url):
@@ -130,10 +132,12 @@ def lambda_handler(event, context):
     sns = boto3.client("sns", config=config)
     topic = os.environ["ALERT_TOPIC_ARN"]
     try:
+        dispatcher_dlq_url = os.environ.get("DISPATCHER_DLQ_URL")
         report = check_pipeline(
             db.Table(os.environ["SUMMARY_TABLE_NAME"]), status, json.loads(os.environ["FEEDS"]),
             queue_size(sqs, os.environ["RAW_QUEUE_URL"]), queue_size(sqs, os.environ["DLQ_URL"]),
             now, int(os.environ["PENDING_TIMEOUT"]),
+            dispatcher_dlq=queue_size(sqs, dispatcher_dlq_url) if dispatcher_dlq_url else 0,
         )
         if os.environ.get("PUBLIC_URL"):
             try:

@@ -10,6 +10,39 @@ NOW = 1_800_000_000
 URL = "https://example.com/news.xml"
 
 
+def test_dispatcher_failures_are_separate_from_failed_articles():
+    articles, status = Mock(), Mock()
+    articles.scan.return_value = {"Items": [{"pk": "SOURCE#bbc", "sk": "ITEM#1", "created_at": NOW}]}
+    status.get_item.return_value = {"Item": {"checked_at": NOW}}
+    report = monitor.check_pipeline(articles, status, {"bbc": URL}, 0, 0, NOW, dispatcher_dlq=2)
+    assert report["issues"] == ["dispatcher_dlq:2"]
+    assert report["dispatcher_dlq"] == 2
+    assert report["dlq"] == 0
+
+
+def test_cli_counts_a_shared_dispatcher_dlq_once(monkeypatch, capsys):
+    from backend.tools import check_pipeline as cli
+
+    session, scheduler, sqs = Mock(), Mock(), Mock()
+    session.client.side_effect = {"scheduler": scheduler, "sqs": sqs}.__getitem__
+    monkeypatch.setattr(cli.boto3, "Session", lambda **kwargs: session)
+    monkeypatch.setattr(cli.sys, "argv", ["check_pipeline.py", "--prefix", "test"])
+    session.resource.return_value.Table.return_value.scan.return_value = {"Items": []}
+    scheduler.get_paginator.return_value.paginate.return_value = [
+        {"Schedules": [{"Name": name, "GroupName": "default", "State": "ENABLED"} for name in ("a", "b")]}
+    ]
+    scheduler.get_schedule.return_value = {"Target": {
+        "DeadLetterConfig": {"Arn": "arn:aws:sqs:ap-northeast-1:123456789012:test-dispatcher-dlq"},
+    }}
+    sqs.get_queue_url.side_effect = lambda QueueName: {"QueueUrl": QueueName}
+    sqs.get_queue_attributes.side_effect = lambda QueueUrl, **kwargs: {
+        "Attributes": {"ApproximateNumberOfMessages": "3" if QueueUrl == "test-dispatcher-dlq" else "0"}
+    }
+    assert cli.main() == 1
+    assert json.loads(capsys.readouterr().out)["dispatcher_dlq"] == 3
+    assert sqs.get_queue_attributes.call_count == 3
+
+
 def test_checks_scan_all_pages_and_ignore_expired_pending():
     articles = Mock()
     articles.scan.side_effect = [

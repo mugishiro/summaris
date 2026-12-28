@@ -9,8 +9,13 @@ variable "project_name" {
   type        = string
 }
 
-variable "state_machine_arn" {
-  description = "Target Step Functions state machine ARN."
+variable "dispatcher_arn" {
+  description = "Lambda function to invoke for each scheduled feed."
+  type        = string
+}
+
+variable "dispatcher_dlq_arn" {
+  description = "SQS queue for failed deliveries to the dispatcher."
   type        = string
 }
 

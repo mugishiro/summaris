@@ -179,8 +179,8 @@ variable "queue_worker_error_alarm_threshold" {
   default     = 1
 }
 
-variable "pipeline_failure_alarm_threshold" {
-  description = "Number of Step Functions execution failures within five minutes required to raise the alarm"
+variable "dispatcher_dlq_alarm_threshold" {
+  description = "Number of visible messages in the Dispatcher failure queue required to raise the alarm"
   type        = number
   default     = 1
 }

@@ -23,7 +23,7 @@ locals {
   summarizer_arn     = var.enable_lambda_deployment ? module.lambda_summarizer[0].arn : var.summarizer_lambda_arn
   dispatcher_arn     = var.enable_lambda_deployment ? module.lambda_dispatcher[0].arn : var.dispatcher_lambda_arn
   queue_worker_arn   = var.enable_lambda_deployment ? module.lambda_queue_worker[0].arn : var.queue_worker_lambda_arn
-  content_api_arn    = var.enable_lambda_deployment ? module.lambda_content_api[0].arn : var.content_api_lambda_arn
+  content_api_name   = "${local.project_prefix}-content-api"
   content_api_invoke = var.enable_lambda_deployment ? module.lambda_content_api[0].invoke_arn : var.content_api_lambda_invoke_arn
   raw_archive_suffix = coalesce(var.raw_archive_suffix, substr(md5("${var.aws_account_id}-${var.environment}"), 0, 8))
   api_stage_name     = var.environment
@@ -356,9 +356,7 @@ data "aws_iam_policy_document" "lambda_inline" {
     actions = [
       "sqs:SendMessage"
     ]
-    resources = [
-      module.raw_queue.queue_arn
-    ]
+    resources = concat([module.raw_queue.queue_arn], aws_sqs_queue.dispatcher_dlq[*].arn)
   }
 
   statement {
@@ -377,18 +375,6 @@ data "aws_iam_policy_document" "lambda_inline" {
     ]
   }
 
-
-  statement {
-    sid    = "InvokePipelineFunctions"
-    effect = "Allow"
-    actions = [
-      "lambda:InvokeFunction"
-    ]
-    resources = [
-      local.summarizer_arn,
-      local.queue_worker_arn
-    ]
-  }
 
   statement {
     sid    = "AlertTopicPublish"
@@ -410,18 +396,27 @@ module "lambda_summarizer" {
   runtime          = "python3.11"
   filename         = local.lambda_packages.summarizer
   source_code_hash = filebase64sha256(local.lambda_packages.summarizer)
-  timeout          = 120
+  timeout          = 180
 
   environment = {
-    BEDROCK_MODEL_ID                 = var.bedrock_model_id
-    PROMPT_SECRET_NAME               = var.prompt_secret_name
-    SUMMARIZER_PROVIDER              = var.summarizer_provider
-    CLOUDFLARE_ACCOUNT_ID            = var.cloudflare_account_id
-    CLOUDFLARE_MODEL_ID              = var.cloudflare_model_id
-    CLOUDFLARE_TIMEOUT_SECONDS       = tostring(var.cloudflare_timeout_seconds)
-    CLOUDFLARE_API_TOKEN_SECRET_NAME = var.cloudflare_api_token_secret_name
-    SOURCE_STATUS_TABLE              = module.source_status_table.name
-    MAX_DAILY_SUMMARIES              = tostring(var.max_daily_summaries)
+    SUMMARY_TABLE_NAME                   = module.summary_table.name
+    RAW_BUCKET_NAME                      = module.raw_archive_bucket.bucket_name
+    DETAIL_TTL_SECONDS                   = tostring(var.detail_ttl_seconds)
+    DETAIL_PENDING_TIMEOUT_SECONDS       = tostring(var.detail_pending_timeout_seconds)
+    ALERT_TOPIC_ARN                      = aws_sns_topic.alerts.arn
+    ENABLE_SUMMARY_TRANSLATION           = tostring(var.enable_summary_translation)
+    CLOUDFLARE_TRANSLATE_MODEL_ID        = var.cloudflare_translate_model_id
+    CLOUDFLARE_TRANSLATE_TIMEOUT_SECONDS = tostring(var.cloudflare_translate_timeout_seconds)
+    CLOUDFLARE_TRANSLATE_SOURCE_LANG     = var.cloudflare_translate_source_lang
+    BEDROCK_MODEL_ID                     = var.bedrock_model_id
+    PROMPT_SECRET_NAME                   = var.prompt_secret_name
+    SUMMARIZER_PROVIDER                  = var.summarizer_provider
+    CLOUDFLARE_ACCOUNT_ID                = var.cloudflare_account_id
+    CLOUDFLARE_MODEL_ID                  = var.cloudflare_model_id
+    CLOUDFLARE_TIMEOUT_SECONDS           = tostring(var.cloudflare_timeout_seconds)
+    CLOUDFLARE_API_TOKEN_SECRET_NAME     = var.cloudflare_api_token_secret_name
+    SOURCE_STATUS_TABLE                  = module.source_status_table.name
+    MAX_DAILY_SUMMARIES                  = tostring(var.max_daily_summaries)
   }
 
   tags = merge(var.default_tags, { Service = "summarizer" })
@@ -464,21 +459,17 @@ module "lambda_queue_worker" {
     SUMMARY_TABLE_NAME                   = module.summary_table.name
     RAW_BUCKET_NAME                      = module.raw_archive_bucket.bucket_name
     ENABLE_TITLE_TRANSLATION             = tostring(var.enable_title_translation)
-    ENABLE_SUMMARY_TRANSLATION           = tostring(var.enable_summary_translation)
     TITLE_TRANSLATION_PROVIDER           = var.title_translation_provider
     TITLE_TRANSLATION_MODEL_ID           = var.title_translation_model_id
     MAX_DAILY_TITLE_TRANSLATIONS         = tostring(var.max_daily_title_translations)
     SOURCE_STATUS_TABLE                  = module.source_status_table.name
     TRANSLATE_REGION                     = var.aws_region
-    DETAIL_TTL_SECONDS                   = tostring(var.detail_ttl_seconds)
     SUMMARY_TTL_SECONDS                  = tostring(var.summary_ttl_seconds)
     CLOUDFLARE_ACCOUNT_ID                = var.cloudflare_account_id
     CLOUDFLARE_TRANSLATE_MODEL_ID        = var.cloudflare_translate_model_id
     CLOUDFLARE_TRANSLATE_TIMEOUT_SECONDS = tostring(var.cloudflare_translate_timeout_seconds)
     CLOUDFLARE_TRANSLATE_SOURCE_LANG     = var.cloudflare_translate_source_lang
     CLOUDFLARE_API_TOKEN_SECRET_NAME     = var.cloudflare_api_token_secret_name
-    SUMMARIZER_LAMBDA_ARN                = local.summarizer_arn
-    ALERT_TOPIC_ARN                      = aws_sns_topic.alerts.arn
   }
 
   tags = merge(var.default_tags, { Service = "queue-worker" })
@@ -488,8 +479,8 @@ module "lambda_content_api" {
   count  = var.enable_lambda_deployment ? 1 : 0
   source = "../../modules/lambda_function"
 
-  function_name    = "${local.project_prefix}-content-api"
-  role_arn         = aws_iam_role.lambda[0].arn
+  function_name    = local.content_api_name
+  role_arn         = aws_iam_role.content_api[0].arn
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"
   filename         = local.lambda_packages.content_api
@@ -500,18 +491,20 @@ module "lambda_content_api" {
   environment = {
     SUMMARY_TABLE_NAME             = module.summary_table.name
     ARTICLE_INDEX_NAME             = var.enable_article_index_reads ? local.article_index_name : ""
-    WORKER_LAMBDA_ARN              = local.queue_worker_arn
+    SUMMARIZER_LAMBDA_ARN          = local.summarizer_arn
     DETAIL_TTL_SECONDS             = tostring(var.detail_ttl_seconds)
     DETAIL_PENDING_TIMEOUT_SECONDS = tostring(var.detail_pending_timeout_seconds)
     ALERT_TOPIC_ARN                = aws_sns_topic.alerts.arn
   }
 
   tags = merge(var.default_tags, { Service = "content-api" })
+
+  depends_on = [aws_iam_role_policy.content_api]
 }
 
 resource "aws_cloudwatch_log_group" "content_api_lambda" {
   count             = var.enable_lambda_deployment ? 1 : 0
-  name              = "/aws/lambda/${module.lambda_content_api[0].name}"
+  name              = "/aws/lambda/${local.content_api_name}"
   retention_in_days = 14
 }
 
@@ -589,95 +582,10 @@ resource "aws_lambda_permission" "content_api_gateway" {
   source_arn    = "${aws_apigatewayv2_api.content.execution_arn}/*/*"
 }
 
-resource "aws_iam_role" "step_functions" {
-  name               = "${local.project_prefix}-sfn"
-  assume_role_policy = data.aws_iam_policy_document.sfn_assume.json
-
-  tags = merge(var.default_tags, {
-    Service = "step-functions"
-  })
-}
-
-data "aws_iam_policy_document" "sfn_assume" {
-  statement {
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "Service"
-      identifiers = ["states.${var.aws_region}.amazonaws.com"]
-    }
-  }
-}
-
-resource "aws_iam_role_policy" "sfn_invoke_lambda" {
-  name   = "${local.project_prefix}-sfn-invoke"
-  role   = aws_iam_role.step_functions.id
-  policy = data.aws_iam_policy_document.sfn_invoke_lambda.json
-}
-
-data "aws_iam_policy_document" "sfn_invoke_lambda" {
-  statement {
-    actions   = ["lambda:InvokeFunction"]
-    effect    = "Allow"
-    resources = [local.dispatcher_arn]
-  }
-}
-
-resource "aws_iam_role_policy" "sfn_eventbridge" {
-  name   = "${local.project_prefix}-sfn-eventbridge"
-  role   = aws_iam_role.step_functions.id
-  policy = data.aws_iam_policy_document.sfn_eventbridge.json
-}
-
-data "aws_iam_policy_document" "sfn_eventbridge" {
-  statement {
-    actions = [
-      "events:PutRule",
-      "events:PutTargets",
-      "events:DeleteRule",
-      "events:RemoveTargets",
-      "events:DescribeRule",
-      "events:CreateManagedRule",
-      "events:TagResource",
-      "events:ListTagsForResource"
-    ]
-    effect    = "Allow"
-    resources = ["arn:${data.aws_partition.current.partition}:events:${var.aws_region}:${var.aws_account_id}:rule/*"]
-  }
-
-  statement {
-    actions   = ["iam:CreateServiceLinkedRole"]
-    effect    = "Allow"
-    resources = ["*"]
-    condition {
-      test     = "StringEquals"
-      variable = "iam:AWSServiceName"
-      values   = ["events.amazonaws.com"]
-    }
-  }
-}
-
-module "pipeline_state_machine" {
-  source = "../../modules/stepfunctions"
-
-  name     = "${local.project_prefix}-pipeline"
-  role_arn = aws_iam_role.step_functions.arn
-  definition = templatefile(
-    "${path.module}/../../modules/stepfunctions/pipeline.asl.json",
-    {
-      DispatcherLambdaArn = local.dispatcher_arn
-    }
-  )
-
-  tags = merge(var.default_tags, {
-    Environment = var.environment
-  })
-}
-
 resource "aws_cloudwatch_dashboard" "pipeline" {
   count          = var.enable_monitoring ? 1 : 0
   dashboard_name = "${local.project_prefix}-pipeline"
   dashboard_body = templatefile("${path.module}/templates/dashboard.json.tpl", {
-    state_machine_name = module.pipeline_state_machine.name
     content_api_name   = var.enable_lambda_deployment ? module.lambda_content_api[0].name : "content-api"
     summarizer_name    = var.enable_lambda_deployment ? module.lambda_summarizer[0].name : "summarizer"
     dispatcher_name    = var.enable_lambda_deployment ? module.lambda_dispatcher[0].name : "dispatcher"
@@ -728,23 +636,23 @@ resource "aws_cloudwatch_metric_alarm" "queue_worker_errors" {
   }
 }
 
-resource "aws_cloudwatch_metric_alarm" "pipeline_failures" {
-  count               = var.enable_monitoring ? 1 : 0
-  alarm_name          = "${local.project_prefix}-pipeline-failures"
-  alarm_description   = "prod Step Functions pipeline recorded execution failure"
+resource "aws_cloudwatch_metric_alarm" "dispatcher_failures" {
+  count               = var.enable_monitoring && length(var.scheduler_sources) > 0 ? 1 : 0
+  alarm_name          = "${local.project_prefix}-dispatcher-failures"
+  alarm_description   = "Feed delivery or Dispatcher execution failed after retries"
   comparison_operator = "GreaterThanOrEqualToThreshold"
   evaluation_periods  = 1
-  threshold           = var.pipeline_failure_alarm_threshold
-  metric_name         = "ExecutionsFailed"
-  namespace           = "AWS/States"
+  threshold           = var.dispatcher_dlq_alarm_threshold
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  namespace           = "AWS/SQS"
   period              = 300
-  statistic           = "Sum"
+  statistic           = "Maximum"
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
   ok_actions          = [aws_sns_topic.alerts.arn]
 
   dimensions = {
-    StateMachineArn = module.pipeline_state_machine.arn
+    QueueName = aws_sqs_queue.dispatcher_dlq[0].name
   }
 }
 
@@ -769,19 +677,44 @@ resource "aws_cloudwatch_metric_alarm" "api_gateway_5xx" {
   }
 }
 
+# Feed delivery and execution failures are not article jobs. Keep them out of
+# the worker queue and its redrive path.
+resource "aws_sqs_queue" "dispatcher_dlq" {
+  count                     = length(var.scheduler_sources) > 0 ? 1 : 0
+  name                      = "${local.project_prefix}-dispatcher-dlq"
+  message_retention_seconds = 14 * 86400
+  sqs_managed_sse_enabled   = true
+  tags                      = var.default_tags
+}
+
+resource "aws_lambda_function_event_invoke_config" "dispatcher" {
+  count                  = var.enable_lambda_deployment && length(var.scheduler_sources) > 0 ? 1 : 0
+  function_name          = module.lambda_dispatcher[0].name
+  maximum_retry_attempts = 2
+
+  destination_config {
+    on_failure {
+      destination = aws_sqs_queue.dispatcher_dlq[0].arn
+    }
+  }
+
+  depends_on = [aws_iam_role_policy.lambda_inline]
+}
+
 module "ingestion_scheduler" {
   count = length(var.scheduler_sources) > 0 ? 1 : 0
 
   # A new rate schedule can fire as soon as it is created. The consumer
   # must already know how to persist articles dispatched by the new feeds.
-  depends_on = [module.lambda_queue_worker]
+  depends_on = [module.lambda_queue_worker, aws_lambda_function_event_invoke_config.dispatcher]
 
-  source            = "../../modules/eventbridge_scheduler"
-  environment       = var.environment
-  project_name      = var.project_name
-  state_machine_arn = module.pipeline_state_machine.arn
-  sources           = var.scheduler_sources
-  tags              = var.default_tags
+  source             = "../../modules/eventbridge_scheduler"
+  environment        = var.environment
+  project_name       = var.project_name
+  dispatcher_arn     = local.dispatcher_arn
+  dispatcher_dlq_arn = aws_sqs_queue.dispatcher_dlq[0].arn
+  sources            = var.scheduler_sources
+  tags               = var.default_tags
 }
 
 module "raw_queue" {

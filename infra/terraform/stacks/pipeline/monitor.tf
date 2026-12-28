@@ -38,7 +38,7 @@ resource "aws_iam_role_policy" "monitor" {
       {
         Effect   = "Allow"
         Action   = ["sqs:GetQueueAttributes"]
-        Resource = [module.raw_queue.queue_arn, module.raw_queue.dlq_arn]
+        Resource = concat([module.raw_queue.queue_arn, module.raw_queue.dlq_arn], aws_sqs_queue.dispatcher_dlq[*].arn)
       },
       {
         Effect   = "Allow"
@@ -81,6 +81,7 @@ module "lambda_monitor" {
     SOURCE_STATUS_TABLE = module.source_status_table.name
     RAW_QUEUE_URL       = module.raw_queue.queue_url
     DLQ_URL             = module.raw_queue.dlq_url
+    DISPATCHER_DLQ_URL  = try(aws_sqs_queue.dispatcher_dlq[0].url, "")
     ALERT_TOPIC_ARN     = aws_sns_topic.alerts.arn
     FEEDS               = jsonencode({ for s in var.scheduler_sources : s.id => s.endpoint.url if try(s.endpoint.url, null) != null })
     PUBLIC_URL          = var.enable_static_frontend ? "https://${aws_cloudfront_distribution.frontend_static[0].domain_name}" : ""

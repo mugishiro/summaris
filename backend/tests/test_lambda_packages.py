@@ -20,7 +20,7 @@ def test_lambda_package_is_self_contained(name, tmp_path):
     with zipfile.ZipFile(BACKEND.parent / "dist" / f"{name}.zip") as archive:
         assert archive.read("handler.py") == (LAMBDAS / name / "handler.py").read_bytes()
         for directory in ("shared", "services"):
-            included = name == "queue_worker" or directory == "shared"
+            included = name in {"queue_worker", "summarizer"} or directory == "shared"
             for source in (BACKEND / directory).glob("*.py"):
                 member = f"backend/{directory}/{source.name}"
                 if included:
@@ -29,7 +29,7 @@ def test_lambda_package_is_self_contained(name, tmp_path):
                     assert member not in archive.namelist()
         archive.extractall(tmp_path)
 
-    env = {**os.environ, "PYTHONPATH": "", "SUMMARIZER_LAMBDA_ARN": "test",
+    env = {**os.environ, "PYTHONPATH": "",
            "AWS_EC2_METADATA_DISABLED": "true", "AWS_ACCESS_KEY_ID": "testing",
            "AWS_SECRET_ACCESS_KEY": "testing", "AWS_DEFAULT_REGION": "ap-northeast-1"}
     subprocess.run(

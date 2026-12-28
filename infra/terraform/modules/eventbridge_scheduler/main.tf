@@ -22,25 +22,26 @@ resource "aws_iam_role" "scheduler" {
   })
 }
 
-data "aws_iam_policy_document" "scheduler_permissions" {
+data "aws_iam_policy_document" "invoke_dispatcher" {
   statement {
-    sid    = "AllowStateMachineStart"
-    effect = "Allow"
-    actions = [
-      "states:StartExecution"
-    ]
-    resources = [var.state_machine_arn]
+    actions   = ["lambda:InvokeFunction"]
+    resources = [var.dispatcher_arn]
+  }
+  statement {
+    actions   = ["sqs:SendMessage"]
+    resources = [var.dispatcher_dlq_arn]
   }
 }
 
-resource "aws_iam_role_policy" "scheduler" {
-  name   = "${var.environment}-${var.project_name}-scheduler-start"
+resource "aws_iam_role_policy" "invoke_dispatcher" {
+  name   = "${var.environment}-${var.project_name}-scheduler-invoke"
   role   = aws_iam_role.scheduler.id
-  policy = data.aws_iam_policy_document.scheduler_permissions.json
+  policy = data.aws_iam_policy_document.invoke_dispatcher.json
 }
 
 resource "aws_scheduler_schedule" "this" {
-  for_each = local.sources
+  for_each   = local.sources
+  depends_on = [aws_iam_role_policy.invoke_dispatcher]
 
   name        = substr("${var.environment}-${var.project_name}-${each.key}", 0, 64)
   description = coalesce(each.value.description, "Schedule for ${each.value.name}")
@@ -53,8 +54,11 @@ resource "aws_scheduler_schedule" "this" {
   }
 
   target {
-    arn      = var.state_machine_arn
+    arn      = var.dispatcher_arn
     role_arn = aws_iam_role.scheduler.arn
+    dead_letter_config {
+      arn = var.dispatcher_dlq_arn
+    }
     input = jsonencode(
       merge(
         {

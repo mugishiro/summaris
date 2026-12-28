@@ -23,9 +23,9 @@ output "dynamodb_export_role_arn" {
   description = "IAM role assumed by DynamoDB export tasks"
 }
 
-output "state_machine_arn" {
-  value       = module.pipeline_state_machine.arn
-  description = "ARN of the Step Functions pipeline"
+output "dispatcher_dlq_arn" {
+  value       = one(aws_sqs_queue.dispatcher_dlq[*].arn)
+  description = "Failed feed delivery and Dispatcher invocation records"
 }
 
 output "scheduler_names" {

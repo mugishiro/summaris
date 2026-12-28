@@ -85,8 +85,11 @@ GitHub Actions runs backend tests with test credentials, mocked API client tests
 
 ### Scheduled ingestion
 
-EventBridge Scheduler runs each source every six hours. Step Functions runs a single
-Dispatcher task with up to two retries. Dispatcher uses conditional GET with ETag
+EventBridge Scheduler invokes the Dispatcher Lambda directly every six hours
+for each source. The schedule sends the source, feed URL and any per-feed
+settings as the Lambda event. Scheduler retries delivery failures. Once Lambda
+accepts an event, it retries function errors up to twice, waiting about one
+minute and then two minutes. Dispatcher uses conditional GET with ETag
 and Last-Modified when available, with an unconditional refresh after 24 hours.
 It parses RSS, RDF and Atom, normalizes links, checks IDs in DynamoDB batches
 and enqueues up to 20 articles per source per run by default. A source can
@@ -120,8 +123,9 @@ An overlapping delivery can retry until the article is stored. A crash after
 translation and before saving can still require another translation.
 The scheduled flow invokes Dispatcher and Queue Worker. The other three
 deployed functions serve the Content API, generate summaries and monitor
-the pipeline. Feed checks run inside Dispatcher. Collector and postprocess
-are packaged only inside Queue Worker.
+the pipeline. Feed checks run inside Dispatcher. Queue Worker accepts only
+ingestion records from SQS. It never invokes another Lambda. Both Queue
+Worker and Summarizer package the collector and persistence helpers.
 
 ### Reading and generating summaries
 
@@ -151,16 +155,27 @@ back to its official feed to avoid including page navigation. Headline-only
 records are excluded before applying the list limit and return 404 on detail
 requests. The API retains the source type for usable articles.
 
-A POST claims an attempt with a timestamp and a unique ID, then invokes Queue
-Worker asynchronously. The worker prefers the archived article, calls the
-Summarizer Lambda only on demand and conditionally updates summary fields.
+A POST records a pending attempt with a timestamp and a unique ID. Content
+API invokes Summarizer directly with an asynchronous Lambda event and returns
+HTTP 202. The existing `workerRequestId` response field holds the invocation
+request ID. This path runs independently of the ingestion queue.
+The Content API has its own execution role. Its only Lambda invocation
+permission targets Summarizer. The ingestion role cannot invoke Summarizer.
+
+Summarizer conditionally sets `detail_started_at` for the current pending
+attempt and reads the article in the same DynamoDB operation. Duplicate,
+expired and superseded requests stop before calling the model. Summarizer
+reads the archived text from S3, falling back to the stored article URL
+and feed if necessary. It calls the model, validates the response and saves
+the result only if the same attempt still owns the article. A new explicit
+attempt clears the start marker. Failures update the same attempt and
+unexpected generation failures are published to the alert topic.
 Nova must finish normally and return complete JSON with a nonempty
 `summary_long` of up to 500 characters. Generating a summary leaves the
 original article expiry unchanged. A cached summary is available only while
 its article is still published.
 Generation failures can be retried after 30 seconds, or at 00:00 UTC for the
-daily quota. The worker uses the Lambda error type
-`DailySummaryLimitExceeded` to distinguish this case from transient failures.
+daily quota. Summarizer maps `DailySummaryLimitExceeded` to `daily_limit`.
 A pending attempt can be replaced after 15 minutes. While the tab is visible,
 the browser checks each pending article independently, including after its
 dialog closes. Checks use delays of 1, 2, 4, 8 and then 10 seconds, with a
@@ -187,6 +202,16 @@ on the last recent full download of a nonempty feed. An HTTP 304 advances
 `deferred` before retrying a feed. Two consecutive nonempty raw-queue readings also
 raise an issue. The monitor cannot consume messages or invoke Bedrock.
 
+The `dispatcher_dlq` count covers failed feed checks, separately from the
+article worker's `dlq` count. Scheduler deliveries that exhaust retries and
+failed asynchronous Dispatcher invocations are retained in
+`prod-news-dispatcher-dlq` for 14 days. Inspect the scheduler error attributes
+or the Lambda invocation record and correlate it with
+`/aws/lambda/prod-news-dispatcher` in CloudWatch Logs. These are feed events
+and must not be redriven into the article queue. When supplying an external
+Dispatcher Lambda, configure its asynchronous failure destination and SQS
+send permission separately.
+
 Check `/aws/lambda/prod-news-monitor` in CloudWatch Logs for the latest report
 (14-day retention). The monitor stores its last issue list under
 `MONITOR / PIPELINE` and publishes changes, recovery and check failures to
@@ -205,7 +230,8 @@ Check the article ID, publication time and worker logs
 before retrying. Do not replay expired articles or permanent access denials.
 
 Run `python3 backend/package_lambdas.py` to build the five active packages.
-After changing collector or postprocess, rebuild with `--only queue_worker`.
+After changing collector or postprocess, rebuild with
+`--only queue_worker --only summarizer`.
 Rebuild all packages after modifying shared helpers. Check the production workspace, save a backup of the
 Terraform state, and review the complete plan before applying changes.
 Publish new static assets before replacing the HTML. Keep older assets available
@@ -215,7 +241,7 @@ for cached pages.
 | Path | Role |
 | --- | --- |
 | `backend/lambdas/` | Five Lambda entry points, one directory per deployed function |
-| `backend/services/` | Article collection and storage, packaged with Queue Worker |
+| `backend/services/` | Article collection and storage shared by Queue Worker and Summarizer |
 | `backend/shared/` | Shared feed, URL, translation and storage helpers |
 | `backend/tools/` | Pipeline checks, DLQ inspection and headline backfill |
 | `frontend/` | Next.js 15 App Router |

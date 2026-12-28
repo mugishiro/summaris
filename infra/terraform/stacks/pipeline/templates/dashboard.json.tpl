@@ -5,19 +5,19 @@
       "width": 12,
       "height": 6,
       "properties": {
-        "title": "Pipeline Executions",
+        "title": "Dispatcher Lambda Activity",
         "region": "${region}",
         "metrics": [
-          [ "AWS/States", "ExecutionsSucceeded", "StateMachineName", "${state_machine_name}" ],
-          [ ".", "ExecutionsFailed", ".", ".", { "yAxis": "right" } ],
-          [ ".", "ExecutionsTimedOut", ".", ".", { "yAxis": "right" } ]
+          [ "AWS/Lambda", "Invocations", "FunctionName", "${dispatcher_name}" ],
+          [ ".", "Errors", ".", ".", { "yAxis": "right" } ],
+          [ ".", "Throttles", ".", ".", { "yAxis": "right" } ]
         ],
         "stat": "Sum",
         "view": "timeSeries",
         "period": 300,
         "yAxis": {
-          "left": { "label": "Succeeded" },
-          "right": { "label": "Failed/Timeout" }
+          "left": { "label": "Invocations" },
+          "right": { "label": "Errors/Throttles" }
         }
       }
     },
@@ -46,22 +46,15 @@
       "width": 12,
       "height": 6,
       "properties": {
-        "title": "Polling Success Rate",
+        "title": "Dispatcher Asynchronous Failures",
         "region": "${region}",
         "metrics": [
-          [ { "expression": "100 * m1 / IF(m4>0,m4,1)", "label": "Success %", "id": "e1" } ],
-          [ { "expression": "100 * (m2 + m3) / IF(m4>0,m4,1)", "label": "Failure %", "id": "e2" } ],
-          [ "AWS/States", "ExecutionsSucceeded", "StateMachineName", "${state_machine_name}", { "id": "m1", "stat": "Sum", "visible": false } ],
-          [ ".", "ExecutionsFailed", ".", ".", { "id": "m2", "stat": "Sum", "visible": false } ],
-          [ ".", "ExecutionsTimedOut", ".", ".", { "id": "m3", "stat": "Sum", "visible": false } ],
-          [ { "expression": "m1 + m2 + m3", "label": "Total", "id": "m4", "visible": false } ]
+          [ "AWS/Lambda", "AsyncEventsDropped", "FunctionName", "${dispatcher_name}" ],
+          [ ".", "DestinationDeliveryFailures", ".", "." ]
         ],
-        "stat": "Average",
+        "stat": "Sum",
         "view": "timeSeries",
-        "period": 300,
-        "yAxis": {
-          "left": { "label": "Percent", "min": 0, "max": 100 }
-        }
+        "period": 300
       }
     },
     {

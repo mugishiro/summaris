@@ -4,6 +4,8 @@ Content API Lambda.
 Exposes lightweight REST endpoints for cluster summaries:
 - GET /clusters
 - GET /clusters/{id}
+- GET /clusters/{id}/summaries
+- POST /clusters/{id}/summaries (starts Summarizer asynchronously)
 
 This function is intended to run behind an API Gateway HTTP API using the
 payload format version 2.0. Responses include CORS headers so that they can
@@ -52,7 +54,6 @@ DETAIL_PENDING_TIMEOUT_SECONDS = _safe_int_env("DETAIL_PENDING_TIMEOUT_SECONDS",
 ALERT_TOPIC_ARN = (os.getenv("ALERT_TOPIC_ARN") or "").strip()
 
 DYNAMODB = boto3.resource("dynamodb")
-WORKER_LAMBDA_ENV_KEY = "WORKER_LAMBDA_ARN"
 LAMBDA_CLIENT: Optional[Any] = None
 SNS_CLIENT = boto3.client("sns") if ALERT_TOPIC_ARN else None
 
@@ -307,7 +308,7 @@ def _marshall_item(raw_item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     headline_translated = raw_item.get("headline_translated")
     detail_status_raw = _clean_optional_str(raw_item.get("detail_status"))
     detail_status = detail_status_raw
-    # The worker can time out before it records a failure. Legacy pending rows
+    # The Summarizer can time out before it records a failure. Legacy pending rows
     # without a timestamp are also reclaimable on the next explicit POST.
     requested = _maybe_epoch_seconds(raw_item.get("detail_requested_at"))
     timed_out = detail_status == "pending" and (
@@ -437,33 +438,33 @@ def _load_cluster_by_id(cluster_id: str) -> Optional[Dict[str, Any]]:
     return cluster
 
 
-def _get_worker_lambda_client() -> Tuple[Optional[str], Optional[Any]]:
-    """Return the worker Lambda ARN and cached boto3 client."""
+def _get_summarizer_client() -> Tuple[Optional[str], Optional[Any]]:
+    """Return the Summarizer Lambda ARN and cached boto3 client."""
     global LAMBDA_CLIENT  # pylint: disable=global-statement
 
-    worker_lambda_arn = (os.getenv(WORKER_LAMBDA_ENV_KEY) or "").strip()
-    if not worker_lambda_arn:
+    summarizer_arn = (os.getenv("SUMMARIZER_LAMBDA_ARN") or "").strip()
+    if not summarizer_arn:
         return None, None
 
     if LAMBDA_CLIENT is None:
         try:
             LAMBDA_CLIENT = boto3.client("lambda")
         except Exception as exc:  # pylint: disable=broad-except
-            LOGGER.error("Failed to create Lambda client for worker: %s", exc)
+            LOGGER.error("Failed to create Lambda client for Summarizer: %s", exc)
             return None, None
 
-    return worker_lambda_arn, LAMBDA_CLIENT
+    return summarizer_arn, LAMBDA_CLIENT
 
 
 def _start_detail_generation(
     cluster: Dict[str, Any],
     raw_item: Dict[str, Any],
     *,
-    worker_lambda_arn: str,
+    summarizer_arn: str,
     lambda_client: Any,
 ) -> Tuple[bool, Optional[str]]:
-    if not worker_lambda_arn or not lambda_client:
-        raise RuntimeError("Worker Lambda ARN is not configured")
+    if not summarizer_arn or not lambda_client:
+        raise RuntimeError("Summarizer Lambda ARN is not configured")
 
     source_id = _normalise_id(raw_item.get("pk"), "SOURCE#")
     if not source_id:
@@ -471,10 +472,6 @@ def _start_detail_generation(
 
     metadata = _get_source_metadata(source_id)
     feed_url = metadata.get("feed_url") or metadata.get("url")
-    article_link = ensure_source_link(source_id, raw_item.get("link")) or raw_item.get("link") or feed_url or (cluster.get("sources") or [{}])[0].get("url")
-    if not article_link:
-        raise RuntimeError("Article link is required to generate detailed summary")
-
     table = _table()
     requested_at = int(time.time())
 
@@ -495,7 +492,7 @@ def _start_detail_generation(
             Key=key,
             UpdateExpression=(
                 "SET detail_status = :pending, detail_requested_at = :now, detail_request_id = :attempt "
-                "REMOVE detail_failed_at, detail_failure_reason"
+                "REMOVE detail_failed_at, detail_failure_reason, detail_started_at"
             ),
             ConditionExpression=" AND ".join(condition),
             ExpressionAttributeValues=values,
@@ -506,36 +503,26 @@ def _start_detail_generation(
             return False, None
         raise
 
+    # Summarizer reads the current article when it claims the attempt.
     execution_input = {
-        "source": {
-            "id": source_id,
-            "name": metadata.get("name", source_id),
-            "endpoint": {"url": feed_url},
-        },
+        "source": {"id": source_id},
         "endpoint": {"url": feed_url},
-        "item": {
-            "id": cluster["id"],
-            "title": raw_item.get("title") or cluster.get("headline"),
-            "link": article_link,
-        },
-        "request_context": {
-            "reason": "detail",
-            "trigger": "on_demand_summary",
-            "requested_at": requested_at,
-            "request_id": attempt,
-        },
-        "generate_detailed_summary": True,
+        "item": {"id": cluster["id"]},
+        "request_context": {"reason": "detail", "request_id": attempt},
     }
 
     try:
         response = lambda_client.invoke(
-            FunctionName=worker_lambda_arn,
+            FunctionName=summarizer_arn,
             InvocationType="Event",
             Payload=json.dumps(execution_input, ensure_ascii=False).encode("utf-8"),
         )
-    except (ClientError, BotoCoreError) as exc:
-        mark_failed(table, key, attempt, "worker_invoke_failed")
-        LOGGER.exception("Failed to invoke worker Lambda for cluster %s: %s", cluster["id"], exc)
+        if response.get("StatusCode") != 202:
+            raise RuntimeError("Summarizer did not accept the request")
+    except (ClientError, BotoCoreError, RuntimeError) as exc:
+        if mark_failed(table, key, attempt, "summarizer_invoke_failed"):
+            _publish_alert(f"Failed to invoke Summarizer for {cluster['id']}")
+        LOGGER.exception("Failed to invoke Summarizer Lambda for cluster %s: %s", cluster["id"], exc)
         raise
 
     cluster.update(detailStatus="pending", detailRequestedAt=_format_epoch(requested_at),
@@ -580,12 +567,12 @@ def _handle_detail_request(cluster_id: str) -> Dict[str, Any]:
         if time.time() < retry_at:
             return _response(200, {"status": "failed", "detailStatus": "failed", "cluster": cluster})
 
-    worker_lambda_arn, lambda_client = _get_worker_lambda_client()
-    if not worker_lambda_arn or not lambda_client:
+    summarizer_arn, lambda_client = _get_summarizer_client()
+    if not summarizer_arn or not lambda_client:
         return _response(500, {"message": "Detail generation pipeline is not configured"})
     try:
         started, invocation_request_id = _start_detail_generation(
-            cluster, record, worker_lambda_arn=worker_lambda_arn, lambda_client=lambda_client,
+            cluster, record, summarizer_arn=summarizer_arn, lambda_client=lambda_client,
         )
         if not started:
             # A concurrent request claimed or completed the job.
@@ -602,6 +589,7 @@ def _handle_detail_request(cluster_id: str) -> Dict[str, Any]:
 
     return _response(202, {
         "status": "refreshing" if status == "stale" else "started",
+        # Keep the existing HTTP field for clients that trace asynchronous calls.
         "detailStatus": "pending", "cluster": cluster, "workerRequestId": invocation_request_id,
     })
 

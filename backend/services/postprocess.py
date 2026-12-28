@@ -225,33 +225,12 @@ def _sanitize_for_dynamodb(value: Any) -> Any:
     return value
 
 
-def _coerce_int(value: Any) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, Decimal):
-        return int(value)
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _load_existing_item(table, source_id: str, item_id: str) -> Dict[str, Any]:
     response = table.get_item(
         Key={"pk": f"SOURCE#{source_id}", "sk": f"ITEM#{item_id}"},
         ConsistentRead=True,
     )
     return response.get("Item") or {}
-
-
-def _resolve_detail_context(payload: Dict[str, Any]) -> tuple[bool, int | None, str]:
-    request_context = payload.get("request_context") or {}
-    reason = (request_context.get("reason") or "").lower()
-    requested_at = _coerce_int(request_context.get("requested_at"))
-    has_detail_flag = bool(payload.get("generate_detailed_summary"))
-    is_detail_reason = reason in {"detail", "on_demand_summary", "manual_detail"}
-    is_detail_invocation = has_detail_flag or (is_detail_reason and requested_at is not None)
-    return is_detail_invocation, requested_at, reason
 
 
 def _prepare_summary_payload(
@@ -285,81 +264,47 @@ def _prepare_summary_payload(
     return summaries_for_store, summary_long_value
 
 
-def put_summary(payload: Dict[str, Any]) -> None:
+def put_article(payload: Dict[str, Any]) -> None:
+    """An ingestion retry must preserve any pending or completed summary."""
     if not TABLE_NAME:
         raise RuntimeError("SUMMARY_TABLE_NAME must be configured")
     table = dynamodb.Table(TABLE_NAME)
     source_id = payload["source"]["id"]
     article = payload["item"]
     key = {"pk": f"SOURCE#{source_id}", "sk": f"ITEM#{article['id']}"}
-    detail, requested_at, _ = _resolve_detail_context(payload)
-    attempt = (payload.get("request_context") or {}).get("request_id")
     now = int(time.time())
-
-    # A detail job owns only the summary fields. Feed redeliveries can update
-    # metadata but must not reset an in-progress or completed summary.
-    existing = {} if detail and attempt else _load_existing_item(table, source_id, article["id"])
-    values = {":now": now}
-    updates = ["updated_at = :now"]
+    existing = _load_existing_item(table, source_id, article["id"])
+    values = {":now": now, ":partial": "partial", ":empty": {}}
+    updates = [
+        "updated_at = :now",
+        "detail_status = if_not_exists(detail_status, :partial)",
+        "summaries = if_not_exists(summaries, :empty)",
+    ]
     options = {}
     remove = []
-    if not (detail and attempt):
-        link = ensure_source_link(source_id, article["link"]) or article["link"]
-        title = article["title"]
-        translation = cached_translation(existing, title)
-        if not translation and not payload.get("metrics", {}).get("body_unavailable"):
-            translation = _translate_headline(title)
-        fields = {"title": _truncate_title(title), "link": link, "metrics": payload.get("metrics", {})}
-        if fields["metrics"].get("body_unavailable"):
-            remove.extend(["list_pk", "list_sk"])
-        else:
-            fields.update(index_keys(existing.get("created_at", now), article["id"]))
-        if article.get("published_at"):
-            fields["published_at"] = article["published_at"]
-        if translation:
-            fields.update(headline_translated=translation, headline_translation_hash=title_hash(title))
-        elif existing.get("headline_translated"):
-            remove.extend(["headline_translated", "headline_translation_hash"])
-        options["ExpressionAttributeNames"] = {f"#{k}": k for k in fields}
-        for name, value in fields.items():
-            updates.append(f"#{name} = :{name}")
-            values[f":{name}"] = value
-        updates.append("created_at = if_not_exists(created_at, :now)")
-
-    if detail:
-        summaries, text = _prepare_summary_payload(payload)
-        if attempt and (not text or "要約を生成できませんでした" in text):
-            raise ValueError("No usable Japanese summary")
-        payload["summaries"] = summaries
-        values.update({":summaries": summaries, ":ready": "ready"})
-        updates.extend(["summaries = :summaries", "detail_status = :ready", "detail_ready_at = :now"])
-        remove.extend(["detail_failure_reason", "detail_failed_at"])
-        if attempt:
-            options["ConditionExpression"] = "detail_status = :pending AND detail_request_id = :attempt"
-            values.update({":pending": "pending", ":attempt": attempt})
-            # A missing archive can force a fresh fetch from a different source.
-            metrics = payload.get("metrics") or {}
-            if "fetch_seconds" in metrics:
-                options["ExpressionAttributeNames"] = {"#metrics": "metrics"}
-                updates.append("#metrics = :metrics")
-                values[":metrics"] = metrics
-        else:
-            options["ConditionExpression"] = "attribute_not_exists(detail_request_id)"
-        if requested_at is not None:
-            updates.append("detail_requested_at = :requested")
-            values[":requested"] = requested_at
-        if DETAIL_TTL_SECONDS > 0:
-            updates.append("detail_expires_at = :detail_expiry")
-            values[":detail_expiry"] = now + DETAIL_TTL_SECONDS
+    link = ensure_source_link(source_id, article["link"]) or article["link"]
+    title = article["title"]
+    translation = cached_translation(existing, title)
+    if not translation and not payload.get("metrics", {}).get("body_unavailable"):
+        translation = _translate_headline(title)
+    fields = {"title": _truncate_title(title), "link": link, "metrics": payload.get("metrics", {})}
+    if fields["metrics"].get("body_unavailable"):
+        remove.extend(["list_pk", "list_sk"])
     else:
-        updates.extend([
-            "detail_status = if_not_exists(detail_status, :partial)",
-            "summaries = if_not_exists(summaries, :empty)",
-        ])
-        values.update({":partial": "partial", ":empty": {}})
+        fields.update(index_keys(existing.get("created_at", now), article["id"]))
+    if article.get("published_at"):
+        fields["published_at"] = article["published_at"]
+    if translation:
+        fields.update(headline_translated=translation, headline_translation_hash=title_hash(title))
+    elif existing.get("headline_translated"):
+        remove.extend(["headline_translated", "headline_translation_hash"])
+    options["ExpressionAttributeNames"] = {f"#{k}": k for k in fields}
+    for name, value in fields.items():
+        updates.append(f"#{name} = :{name}")
+        values[f":{name}"] = value
+    updates.append("created_at = if_not_exists(created_at, :now)")
 
-    if SUMMARY_TTL_SECONDS > 0 and not (detail and attempt):
-        # Article retention starts once. A summary has its own cache deadline.
+    if SUMMARY_TTL_SECONDS > 0:
         updates.append("expires_at = if_not_exists(expires_at, :expiry)")
         values[":expiry"] = now + SUMMARY_TTL_SECONDS
     expression = "SET " + ", ".join(updates)
@@ -369,11 +314,45 @@ def put_summary(payload: Dict[str, Any]) -> None:
                       ExpressionAttributeValues=_sanitize_for_dynamodb(values), **options)
 
 
+def put_detail(table, key: dict, attempt: str, payload: Dict[str, Any]) -> None:
+    """Only the current attempt can finish, without extending article retention."""
+    summaries, text = _prepare_summary_payload(payload)
+    if not text or "要約を生成できませんでした" in text:
+        raise ValueError("No usable Japanese summary")
+
+    now = int(time.time())
+    values = {":now": now, ":summaries": summaries, ":ready": "ready",
+              ":pending": "pending", ":attempt": attempt}
+    updates = ["updated_at = :now", "summaries = :summaries", "detail_status = :ready", "detail_ready_at = :now"]
+    if DETAIL_TTL_SECONDS > 0:
+        updates.append("detail_expires_at = :detail_expiry")
+        values[":detail_expiry"] = now + DETAIL_TTL_SECONDS
+    options = {}
+    # A fresh fetch after an archive miss may have used an RSS excerpt.
+    metrics = payload.get("metrics") or {}
+    if "fetch_seconds" in metrics:
+        options["ExpressionAttributeNames"] = {"#metrics": "metrics"}
+        updates.append("#metrics = :metrics")
+        values[":metrics"] = metrics
+    table.update_item(
+        Key=key,
+        UpdateExpression="SET " + ", ".join(updates) + " REMOVE detail_failed_at, detail_failure_reason",
+        ConditionExpression=("detail_status = :pending AND detail_request_id = :attempt "
+                             "AND (attribute_not_exists(expires_at) OR expires_at > :now)"),
+        ExpressionAttributeValues=_sanitize_for_dynamodb(values),
+        **options,
+    )
+
+
+def archive_key(payload: Dict[str, Any]) -> str:
+    return f"raw/{payload['source']['id']}/{payload['item']['id']}.txt"
+
+
 def archive_raw_body(payload: Dict[str, Any]) -> str | None:
     """Optionally upload the raw article to S3 for auditing."""
     if not RAW_BUCKET or "article_body" not in payload:
         return None
-    key = f"raw/{payload['source']['id']}/{payload['item']['id']}.txt"
+    key = archive_key(payload)
     try:
         s3_client.put_object(
             Bucket=RAW_BUCKET,
@@ -418,13 +397,8 @@ def restore_excerpt(payload: Dict[str, Any], existing: dict, text: str) -> dict:
     return {"status": "recovered"}
 
 
-def store(event: Dict[str, Any]) -> Dict[str, Any]:
-    LOGGER.info("Persisting summary for item id=%s", event["item"].get("id"))
-    archive_key = None if event.get("metrics", {}).get("archive_hit") else archive_raw_body(event)
-    put_summary(event)
-    return {
-        "status": "stored",
-        "summary_table": TABLE_NAME,
-        "raw_archive_key": archive_key,
-        "input": {k: v for k, v in event.items() if k != "article_body"},
-    }
+def store_article(event: Dict[str, Any]) -> Dict[str, Any]:
+    LOGGER.info("Persisting article id=%s", event["item"]["id"])
+    raw_key = archive_raw_body(event)
+    put_article(event)
+    return {"status": "stored", "summary_table": TABLE_NAME, "raw_archive_key": raw_key}

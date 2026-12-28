@@ -39,7 +39,7 @@ def main() -> None:
             package = staging / "backend"
             package.mkdir()
             shutil.copy2(BACKEND / "__init__.py", package)
-            modules = ("shared", "services") if source.parent.name == "queue_worker" else ("shared",)
+            modules = ("shared", "services") if source.parent.name in {"queue_worker", "summarizer"} else ("shared",)
             for module in modules:
                 shutil.copytree(BACKEND / module, package / module,
                                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))

@@ -38,33 +38,46 @@ def _build_payload(**overrides: Any) -> Dict[str, Any]:
     return payload
 
 
-def test_put_summary_with_ingest_reason_marks_partial() -> None:
+def test_ingestion_starts_partial() -> None:
     payload = _build_payload(request_context={"reason": "ingest"})
 
-    postprocess.put_summary(payload)
+    postprocess.put_article(payload)
 
     stored = _stored()
     assert stored["detail_status"] == "partial"
     assert stored["summaries"] == {}
 
 
-def test_put_summary_requires_explicit_detail_request_metadata() -> None:
+def test_article_write_cannot_set_detail_even_with_request_metadata() -> None:
     payload = _build_payload(request_context={"reason": "detail"})
 
-    postprocess.put_summary(payload)
+    postprocess.put_article(payload)
 
     stored = _stored()
     assert stored["detail_status"] == "partial"
     assert stored["summaries"] == {}
 
 
-def test_put_summary_stores_detail_when_flag_and_timestamp_present() -> None:
+def _save_requested_detail(payload):
+    table = postprocess.dynamodb.Table(postprocess.TABLE_NAME)
+    key = {"pk": "SOURCE#source-1", "sk": "ITEM#item-1"}
+    if "Item" not in table.get_item(Key=key):
+        postprocess.put_article(_build_payload())
+    table.update_item(
+        Key=key,
+        UpdateExpression="SET detail_status = :p, detail_request_id = :id, detail_requested_at = :t",
+        ExpressionAttributeValues={":p": "pending", ":id": "attempt", ":t": 1712345678},
+    )
+    postprocess.put_detail(table, key, "attempt", payload)
+
+
+def test_put_detail_preserves_request_time() -> None:
     payload = _build_payload(
         request_context={"reason": "detail", "requested_at": "1712345678"},
         generate_detailed_summary=True,
     )
 
-    postprocess.put_summary(payload)
+    _save_requested_detail(payload)
 
     stored = _stored()
     assert stored["detail_status"] == "ready"
@@ -72,7 +85,7 @@ def test_put_summary_stores_detail_when_flag_and_timestamp_present() -> None:
     assert stored["detail_requested_at"] == 1712345678
 
 
-def test_put_summary_translates_non_japanese_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_put_detail_translates_non_japanese_summary(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = _build_payload(
         summaries={
             "summary_long": "This is an English summary.",
@@ -89,11 +102,10 @@ def test_put_summary_translates_non_japanese_summary(monkeypatch: pytest.MonkeyP
         raising=False,
     )
 
-    postprocess.put_summary(payload)
+    _save_requested_detail(payload)
 
     stored = _stored()
     assert stored["summaries"]["summary_long"] == translated_text
-    assert payload["summaries"]["summary_long"] == translated_text
 
 
 def test_ingest_preserves_existing_ready_summary() -> None:
@@ -110,14 +122,14 @@ def test_ingest_preserves_existing_ready_summary() -> None:
 
     payload = _build_payload(request_context={"reason": "ingest"})
 
-    postprocess.put_summary(payload)
+    postprocess.put_article(payload)
 
     stored = _stored()
     assert stored["detail_status"] == "ready"
     assert stored["summaries"]["summary_long"] == "既存の要約"
 
 
-def test_put_summary_strips_english_segments() -> None:
+def test_put_detail_strips_english_segments() -> None:
     payload = _build_payload(
         summaries={
             "summary_long": "This is an English sentence. 日本語の説明です。",
@@ -126,13 +138,13 @@ def test_put_summary_strips_english_segments() -> None:
         generate_detailed_summary=True,
     )
 
-    postprocess.put_summary(payload)
+    _save_requested_detail(payload)
 
     stored = _stored()
     assert stored["summaries"]["summary_long"] == "日本語の説明です。"
 
 
-def test_put_summary_sets_fallback_when_no_japanese_available() -> None:
+def test_put_detail_rejects_unusable_non_japanese_output() -> None:
     payload = _build_payload(
         summaries={
             "summary_long": "Completely English summary without Japanese.",
@@ -141,10 +153,9 @@ def test_put_summary_sets_fallback_when_no_japanese_available() -> None:
         generate_detailed_summary=True,
     )
 
-    postprocess.put_summary(payload)
-
-    stored = _stored()
-    assert stored["summaries"]["summary_long"] == postprocess.SUMMARY_FALLBACK_MESSAGE
+    with pytest.raises(ValueError, match="No usable Japanese summary"):
+        _save_requested_detail(payload)
+    assert _stored()["detail_status"] == "pending"
 
 
 def test_reuses_translated_title_on_ingestion_and_detail_requests(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -153,9 +164,9 @@ def test_reuses_translated_title_on_ingestion_and_detail_requests(monkeypatch: p
         calls.append(title)
         return "G7首脳が2027年の貿易協議を開始"
     monkeypatch.setattr(postprocess, "_translate_headline", translate)
-    postprocess.put_summary(_build_payload(request_context={"reason": "ingest"}))
-    postprocess.put_summary(_build_payload(request_context={"reason": "ingest"}))
-    postprocess.put_summary(_build_payload(generate_detailed_summary=True))
+    postprocess.put_article(_build_payload(request_context={"reason": "ingest"}))
+    postprocess.put_article(_build_payload(request_context={"reason": "ingest"}))
+    _save_requested_detail(_build_payload())
     stored = _stored()
     assert calls == ["Sample headline"]
     assert stored["headline_translated"] == "G7首脳が2027年の貿易協議を開始"
@@ -166,17 +177,17 @@ def test_reuses_translated_title_on_ingestion_and_detail_requests(monkeypatch: p
 def test_changed_title_is_translated_again(monkeypatch: pytest.MonkeyPatch) -> None:
     translations = iter(["最初の日本語見出し", "変更後の日本語見出し"])
     monkeypatch.setattr(postprocess, "_translate_headline", lambda _, article_body="": next(translations))
-    postprocess.put_summary(_build_payload())
+    postprocess.put_article(_build_payload())
     changed = _build_payload()
     changed["item"]["title"] = "An edited headline"
-    postprocess.put_summary(changed)
+    postprocess.put_article(changed)
     stored = _stored()
     assert stored["headline_translated"] == "変更後の日本語見出し"
     assert stored["headline_translation_hash"] == postprocess.title_hash("An edited headline")
 
 
 def test_missing_translation_never_uses_a_summary_as_the_title() -> None:
-    postprocess.put_summary(_build_payload(generate_detailed_summary=True))
+    _save_requested_detail(_build_payload())
     stored = _stored()
     assert stored["title"] == "Sample headline"
     assert "headline_translated" not in stored
@@ -193,8 +204,9 @@ def test_bedrock_translation_is_stored_and_not_requested_again(monkeypatch: pyte
     monkeypatch.setattr(postprocess, "TITLE_TRANSLATION_PROVIDER", "bedrock")
     monkeypatch.setattr(postprocess, "SOURCE_STATUS_TABLE", "news-status")
     monkeypatch.setattr(postprocess, "bedrock", client)
-    for reason in ["ingest", "ingest", "on_demand_summary"]:
-        postprocess.put_summary(_build_payload(request_context={"reason": reason}))
+    for _ in range(2):
+        postprocess.put_article(_build_payload(request_context={"reason": "ingest"}))
+    _save_requested_detail(_build_payload())
     stored = _stored()
     assert stored["headline_translated"] == "G7首脳が2027年の貿易協議を開始"
     client.converse.assert_called_once()
