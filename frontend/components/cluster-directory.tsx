@@ -116,17 +116,23 @@ export function ClusterDirectory({ clusters }: Props) {
     return [...filteredClusters].sort(compareByAcquisition);
   }, [filteredClusters]);
 
-  const [todayClustersBySource, yesterdayClustersBySource] = useMemo(() => {
+  const visibleClusters = useMemo(() => {
+    if (viewMode === 'latest') return latestClusters;
     const day = new Date(today);
-    const tomorrow = day.setDate(day.getDate() + 1);
-    const yesterday = day.setDate(day.getDate() - 2);
-    const groupBetween = (start: number, end: number) =>
-      groupClustersBySource(latestClusters.filter((item) => {
-        const acquired = getRegistrationTimestamp(item);
-        return acquired >= start && acquired < end;
-      }));
-    return [groupBetween(today, tomorrow), groupBetween(yesterday, today)];
-  }, [latestClusters, today]);
+    if (viewMode === 'yesterday') day.setDate(day.getDate() - 1);
+    const start = day.getTime();
+    const end = day.setDate(day.getDate() + 1);
+    return latestClusters.filter((item) => {
+      const acquired = getRegistrationTimestamp(item);
+      return item.sources.length > 0 && acquired >= start && acquired < end;
+    });
+  }, [latestClusters, today, viewMode]);
+
+  // One article may appear under several sources. Count it before grouping.
+  const sourceGroups = useMemo(
+    () => viewMode === 'latest' ? [] : groupClustersBySource(visibleClusters),
+    [viewMode, visibleClusters]
+  );
 
   const activeCluster = activeClusterId
     ? clusterDetails[activeClusterId] ?? baseClusterMap.get(activeClusterId) ?? null
@@ -252,6 +258,7 @@ export function ClusterDirectory({ clusters }: Props) {
               <button
                 key={option.key}
                 type="button"
+                aria-pressed={isActive}
                 onClick={() => setSourceCategory(option.key)}
                 className={`px-3 py-2 text-sm font-medium transition ${
                   isActive
@@ -267,13 +274,14 @@ export function ClusterDirectory({ clusters }: Props) {
       </section>
 
       <section className="text-sm">
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {VIEW_OPTIONS.map((option) => {
             const isActive = viewMode === option.key;
             return (
               <button
                 key={option.key}
                 type="button"
+                aria-pressed={isActive}
                 onClick={() => setViewMode(option.key)}
                 className={`px-3 py-2 text-sm font-medium transition ${
                   isActive
@@ -285,22 +293,23 @@ export function ClusterDirectory({ clusters }: Props) {
               </button>
             );
           })}
+          <output
+            aria-label="表示中の記事数"
+            className="ml-auto whitespace-nowrap pr-3 text-sm tabular-nums text-slate-600 dark:text-slate-300"
+          >
+            合計 {visibleClusters.length} 件
+          </output>
         </div>
       </section>
 
-      {viewMode === 'today' &&
-        renderSourceGroups(todayClustersBySource, '今日の記事はありません。')}
-
-      {viewMode === 'yesterday' &&
-        renderSourceGroups(yesterdayClustersBySource, '昨日の記事はありません。')}
-
-      {viewMode === 'latest' && (
+      {viewMode === 'latest' ? (
         <section>
-          <p className="px-4 py-2 text-xs text-slate-500">
-            {latestClusters.length ? latestClusters.length + ' 件' : '取得済みの記事がまだありません。'}
-          </p>
-          {renderArticles(latestClusters, true)}
+          {visibleClusters.length > 0 ? renderArticles(visibleClusters, true) : (
+            <p className="px-4 py-2 text-xs text-slate-500">取得済みの記事がまだありません。</p>
+          )}
         </section>
+      ) : (
+        renderSourceGroups(sourceGroups, viewMode === 'today' ? '今日の記事はありません。' : '昨日の記事はありません。')
       )}
 
       {activeCluster && (

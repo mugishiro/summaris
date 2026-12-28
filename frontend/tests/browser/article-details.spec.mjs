@@ -50,6 +50,27 @@ function setHidden(page, hidden) {
   }, hidden);
 }
 
+test('total counts each article once across sources, regions and dates', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-01-04T04:00:00Z'));
+  const nhk = { id: 'nhk-news', name: 'NHK', articleUrl: original };
+  const shared = { ...article, createdAt: '2026-01-04T02:00:00Z', sources: [...article.sources, nhk] };
+  const other = { ...article, id: 'other', createdAt: shared.createdAt, headlineJa: '別の記事' };
+  const yesterday = { ...other, id: 'older', createdAt: '2026-01-03T03:00:00Z' };
+  await openList(page, [shared, other, yesterday]);
+  const total = page.getByRole('status', { name: '表示中の記事数' });
+  await expect(page.getByText(title, { exact: true })).toHaveCount(2);
+  await expect(total).toHaveText('合計 2 件');
+  await page.getByRole('button', { name: '国内' }).click();
+  await expect(total).toHaveText('合計 1 件');
+  await page.getByRole('button', { name: '昨日' }).click();
+  await expect(total).toHaveText('合計 0 件');
+  await expect(page.getByText('昨日の記事はありません。')).toBeVisible();
+  await page.getByRole('button', { name: 'すべて' }).click();
+  await expect(total).toHaveText('合計 1 件');
+  await page.getByRole('button', { name: '取得順' }).click();
+  await expect(total).toHaveText('合計 3 件');
+});
+
 test('local midnight moves articles to yesterday before the next fetch', async ({ page }) => {
   await page.clock.install({ time: new Date('2026-01-04T14:59:30Z') });
   const item = { ...article, createdAt: '2026-01-04T14:00:00Z' };
@@ -61,7 +82,9 @@ test('local midnight moves articles to yesterday before the next fetch', async (
   await expect(page.getByText(title)).toBeVisible();
   await page.clock.fastForward(31000);
   await expect(page.getByText('今日の記事はありません。')).toBeVisible();
+  await expect(page.getByLabel('表示中の記事数')).toHaveText('合計 0 件');
   await page.getByRole('button', { name: '昨日', exact: true }).click();
+  await expect(page.getByLabel('表示中の記事数')).toHaveText('合計 1 件');
   await expect(page.getByText(title)).toBeVisible();
   expect(calls).toBe(1);
 });
@@ -92,6 +115,7 @@ test('auto refresh preserves the filter, open summary and last good list after a
   await expect(page.getByText('生成結果です。')).toBeVisible();
   await page.getByRole('button', { name: '閉じる' }).click();
   await expect(page.locator('li button .font-semibold')).toHaveText(['更新後の記事', title]);
+  await expect(page.getByLabel('表示中の記事数')).toHaveText('合計 2 件');
   await expect(page.getByText(/前回の一覧/)).toHaveCount(0);
   expect(calls).toBe(3);
 });
