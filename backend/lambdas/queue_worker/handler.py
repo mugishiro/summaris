@@ -8,6 +8,8 @@ from typing import Any, Dict
 from botocore.exceptions import ClientError
 
 from backend.services import collector, postprocess
+from backend.shared.article_index import can_restore
+from backend.shared.article_text import excerpt_text
 
 
 # Longer than the worker's 240s timeout, shorter than SQS visibility (300s).
@@ -21,7 +23,11 @@ def _claim_ingestion(key: Dict[str, str]) -> bool:
     now = int(time.time())
     try:
         postprocess.dynamodb.Table(postprocess.SOURCE_STATUS_TABLE).put_item(
-            Item={"pk": key["pk"], "sk": f"INGEST#{key['sk']}", "expires_at": now + INGEST_LEASE_SECONDS},
+            Item={
+                "pk": key["pk"],
+                "sk": f"INGEST#{key['sk']}",
+                "expires_at": now + INGEST_LEASE_SECONDS,
+            },
             ConditionExpression="attribute_not_exists(pk) OR expires_at <= :now",
             ExpressionAttributeValues={":now": now},
         )
@@ -36,7 +42,12 @@ def _ingest(payload: Dict[str, Any]) -> Dict[str, Any]:
     item = payload.get("item") or {}
     source_id = (payload.get("source") or {}).get("id")
     reason = (payload.get("request_context") or {}).get("reason")
-    if not source_id or not item.get("id") or reason != "ingest" or payload.get("generate_detailed_summary"):
+    if (
+        not source_id
+        or not item.get("id")
+        or reason != "ingest"
+        or payload.get("generate_detailed_summary")
+    ):
         raise ValueError("Expected an ingestion record with both source and item IDs")
 
     key = {"pk": f"SOURCE#{source_id}", "sk": f"ITEM#{item['id']}"}
@@ -45,22 +56,22 @@ def _ingest(payload: Dict[str, Any]) -> Dict[str, Any]:
     table = postprocess.dynamodb.Table(postprocess.TABLE_NAME)
     existing = table.get_item(Key=key, ConsistentRead=True).get("Item", {})
     if item.get("recover_excerpt"):
-        if (existing.get("link") != item.get("link") or existing.get("expires_at", 0) <= time.time()
-                or not existing.get("metrics", {}).get("body_unavailable")):
+        if not can_restore(existing, item, time.time()):
             return {"status": "superseded"}
-        if not claimed:
-            raise RuntimeError("Article ingestion is already in progress")
-        text = collector.excerpt_text(item.get("rss_excerpt") or "", existing["title"], existing["link"])
+    elif existing:
+        return {"status": "duplicate"}
+
+    if not claimed:
+        # Let SQS retry if the first worker crashes before committing.
+        raise RuntimeError("Article ingestion is already in progress")
+    if item.get("recover_excerpt"):
+        text = excerpt_text(item.get("rss_excerpt") or "", existing["title"], existing["link"])
         if not text:
             return {"status": "no_excerpt"}
         return postprocess.restore_excerpt(payload, existing, text)
 
-    if existing:
-        return {"status": "duplicate"}
-    if not claimed:
-        # Let SQS retry if the first worker crashes before committing.
-        raise RuntimeError("Article ingestion is already in progress")
-    return postprocess.store_article(collector.collect(payload))
+    article = collector.collect(payload)
+    return postprocess.store_article(article)
 
 
 def handle(event: Dict[str, Any], context: Any) -> Dict[str, Any]:

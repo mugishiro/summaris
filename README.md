@@ -1,6 +1,33 @@
 # World News Digest
 This web service periodically collects articles from major global news sites and displays them. Readers can request Japanese summaries when article text or a feed excerpt is available.
 
+## 記事が画面に届くまでのコードを読む
+
+1. [Dispatcher の dispatch_feed](backend/lambdas/dispatcher/handler.py) から始めます。
+   [read_feed](backend/lambdas/dispatcher/feed.py) が今回の RSS を取得し、
+   [load_deferred](backend/shared/backlog.py) が前回の保留記事を古い順に読みます。
+2. [articles.py](backend/lambdas/dispatcher/articles.py) の `collect_candidates` が保留記事と RSS をまとめ、
+   `select_articles` が保存済みの記事と照合して今回送る分と次回に回す分を決めます。
+   どちらも AWS に接続しないので、[テスト](backend/tests/test_dispatcher.py) で入出力を確認できます。
+3. Dispatcher の `enqueue` が記事を1件ずつ SQS に送り、[Queue Worker の _ingest](backend/lambdas/queue_worker/handler.py) が受け取ります。
+   [collect](backend/services/collector.py) が本文を取得し、[store_article](backend/services/postprocess.py) が保存します。
+4. [Content API の handle](backend/lambdas/content_api/handler.py) で一覧取得と要約リクエストに分かれます。
+   一覧の表示項目は [presentation.py](backend/lambdas/content_api/presentation.py)、
+   要約生成は [Summarizer の handle](backend/lambdas/summarizer/handler.py) で確認できます。
+5. 画面は [ClusterDirectory](frontend/components/cluster-directory.tsx) が入口です。
+   [日付と地域の絞り込み](frontend/lib/article-filters.ts)、[一覧](frontend/components/article-list.tsx)、
+   [記事の詳細](frontend/components/article-dialog.tsx) を分けています。
+
+例えば、保留が A、今回の RSS が A・B・C、送信上限が2件で、どの記事も未保存とします。
+`collect_candidates` は A を先頭に残して A・B・C の3件を返します。
+`select_articles` の結果は `selected = [A, B]`、`overflow = [C]` です。
+C を保留に保存してから A と B を送り、送信に成功したら A の保留記録を削除します。
+
+媒体名・地域・RSS の対応は [sources.json](sources.json) で共有しています。
+定期実行の対象と上限は [Terraform の scheduler_sources](infra/terraform/stacks/pipeline/prod.example.tfvars) で指定します。
+[The Times of India の補助 RSS](backend/lambdas/dispatcher/times_of_india.py) は抜粋を補うために使います。
+補助 RSS だけに載った記事を新規登録することはありません。
+
 ## ローカルで開発する
 
 Node.js 22 を使い、リポジトリのルートから実行します。初回と依存関係を更新したときに `npm ci` が必要です。

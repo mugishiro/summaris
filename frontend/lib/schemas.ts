@@ -4,13 +4,13 @@ const importanceSchema = z.enum(['high', 'medium', 'low']);
 const detailStatusSchema = z
   .enum(['partial', 'pending', 'ready', 'stale', 'failed'])
   .nullish()
-  .transform((value) => (value ?? undefined));
+  .transform((value) => value ?? undefined);
 const optionalStringSchema = z
   .string()
   .trim()
   .min(1)
   .nullish()
-  .transform((value) => (value ?? undefined));
+  .transform((value) => value ?? undefined);
 
 const languageArraySchema = z
   .array(z.string().min(1))
@@ -48,26 +48,23 @@ export const clusterSummarySchema = z.object({
       url: z.string().optional().nullable(),
       articleUrl: optionalStringSchema,
       articleTitle: optionalStringSchema,
-      siteUrl: optionalStringSchema,
+      siteUrl: optionalStringSchema
     })
-  ),
+  )
 });
 
 export type ClusterSummarySchema = z.infer<typeof clusterSummarySchema>;
 
 export const clusterListResponseSchema = z.union([
   z.object({
-    clusters: z.array(clusterSummarySchema),
+    clusters: z.array(clusterSummarySchema)
   }),
-  z.array(clusterSummarySchema),
+  z.array(clusterSummarySchema)
 ]);
 
+// Production wraps a detail in "cluster". The development route returns it directly.
 export const clusterDetailResponseSchema = z.union([
-  z.object({
-    cluster: clusterSummarySchema.nullish(),
-  }),
-  z.object({
-    data: clusterSummarySchema.nullish(),
-  }),
-  clusterSummarySchema,
+  z.object({ cluster: clusterSummarySchema.nullable() }).transform((value) => value.cluster),
+  z.object({ data: clusterSummarySchema.nullable() }).transform((value) => value.data),
+  clusterSummarySchema
 ]);

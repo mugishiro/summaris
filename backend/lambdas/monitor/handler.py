@@ -10,6 +10,7 @@ import boto3
 from botocore.config import Config
 
 from backend.shared.article_index import visibility
+from backend.shared.detail import pending_timed_out
 
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
@@ -31,13 +32,18 @@ def scan_articles(table):
 
 
 def queue_size(sqs, url):
-    names = ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible",
-             "ApproximateNumberOfMessagesDelayed"]
+    names = [
+        "ApproximateNumberOfMessages",
+        "ApproximateNumberOfMessagesNotVisible",
+        "ApproximateNumberOfMessagesDelayed",
+    ]
     attrs = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=names)["Attributes"]
     return sum(int(attrs.get(key, 0)) for key in names)
 
 
-def check_pipeline(articles, status, sources, waiting, dlq, now, pending_timeout=900, *, dispatcher_dlq=0):
+def check_pipeline(
+    articles, status, sources, waiting, dlq, now, pending_timeout=900, *, dispatcher_dlq=0
+):
     issues = []
     if dlq:
         issues.append(f"dlq:{dlq}")
@@ -55,8 +61,7 @@ def check_pipeline(articles, status, sources, waiting, dlq, now, pending_timeout
             continue
         latest[source] = max(latest.get(source, 0), int(row.get("created_at", 0)))
         state = row.get("detail_status", "partial")
-        if state == "pending" and (not row.get("detail_requested_at") or
-                                   (pending_timeout > 0 and now - row["detail_requested_at"] >= pending_timeout)):
+        if pending_timed_out(row, now, pending_timeout):
             state = "overdue"
         counts[state] += 1
     if counts["overdue"]:
@@ -83,15 +88,33 @@ def check_pipeline(articles, status, sources, waiting, dlq, now, pending_timeout
         # A conditional 304 updates checked_at only. Attribute stale dates to the
         # feed only after a successful, recent download of a nonempty document.
         feeds[name] = {
-            "checked": checked, "fetched": fetched, "published": published,
-            "ingested": latest.get(name, 0), "entries": entries,
-            "enqueued": int(row.get("enqueued", 0)), "deferred": int(row.get("deferred", 0)),
-            "stale_on_download": bool(stale and not check_missing and entries and fetched
-                                      and now - fetched <= STALE_SECONDS and fetched - published > STALE_SECONDS),
+            "checked": checked,
+            "fetched": fetched,
+            "published": published,
+            "ingested": latest.get(name, 0),
+            "entries": entries,
+            "enqueued": int(row.get("enqueued", 0)),
+            "deferred": int(row.get("deferred", 0)),
+            "stale_on_download": bool(
+                stale
+                and not check_missing
+                and entries
+                and fetched
+                and now - fetched <= STALE_SECONDS
+                and fetched - published > STALE_SECONDS
+            ),
         }
-    return {"issues": issues, "articles": dict(counts), "public_count": sum(counts.values()),
-            "hidden_count": sum(hidden.values()), "hidden_by_source": dict(hidden),
-            "feeds": feeds, "queue": waiting, "dlq": dlq, "dispatcher_dlq": dispatcher_dlq}
+    return {
+        "issues": issues,
+        "articles": dict(counts),
+        "public_count": sum(counts.values()),
+        "hidden_count": sum(hidden.values()),
+        "hidden_by_source": dict(hidden),
+        "feeds": feeds,
+        "queue": waiting,
+        "dlq": dlq,
+        "dispatcher_dlq": dispatcher_dlq,
+    }
 
 
 def check_public_site(base_url):
@@ -112,14 +135,26 @@ def notify(report, status, sns, topic, now):
         report["issues"].append("queue_nonempty_twice")
     issues = sorted(report["issues"])
     report["issues"] = issues
-    LOGGER.log(logging.WARNING if issues else logging.INFO, "Pipeline health %s", json.dumps(report))
+    LOGGER.log(
+        logging.WARNING if issues else logging.INFO, "Pipeline health %s", json.dumps(report)
+    )
     changed = previous.get("issues", []) != issues
     if changed:
-        sns.publish(TopicArn=topic, Subject="News pipeline health changed" if issues else "News pipeline recovered",
-                    Message=json.dumps(report))
+        sns.publish(
+            TopicArn=topic,
+            Subject="News pipeline health changed" if issues else "News pipeline recovered",
+            Message=json.dumps(report),
+        )
     # Only acknowledge the transition after SNS has accepted it.
-    status.put_item(Item={**STATE_KEY, "issues": issues, "queue": report.get("queue", 0),
-                          "checked_at": now, "expires_at": now + 7 * 86400})
+    status.put_item(
+        Item={
+            **STATE_KEY,
+            "issues": issues,
+            "queue": report.get("queue", 0),
+            "checked_at": now,
+            "expires_at": now + 7 * 86400,
+        }
+    )
     return {**report, "notified": changed}
 
 
@@ -134,9 +169,13 @@ def lambda_handler(event, context):
     try:
         dispatcher_dlq_url = os.environ.get("DISPATCHER_DLQ_URL")
         report = check_pipeline(
-            db.Table(os.environ["SUMMARY_TABLE_NAME"]), status, json.loads(os.environ["FEEDS"]),
-            queue_size(sqs, os.environ["RAW_QUEUE_URL"]), queue_size(sqs, os.environ["DLQ_URL"]),
-            now, int(os.environ["PENDING_TIMEOUT"]),
+            db.Table(os.environ["SUMMARY_TABLE_NAME"]),
+            status,
+            json.loads(os.environ["FEEDS"]),
+            queue_size(sqs, os.environ["RAW_QUEUE_URL"]),
+            queue_size(sqs, os.environ["DLQ_URL"]),
+            now,
+            int(os.environ["PENDING_TIMEOUT"]),
             dispatcher_dlq=queue_size(sqs, dispatcher_dlq_url) if dispatcher_dlq_url else 0,
         )
         if os.environ.get("PUBLIC_URL"):
@@ -148,6 +187,9 @@ def lambda_handler(event, context):
         return notify(report, status, sns, topic, now)
     except Exception:
         LOGGER.exception("Health check could not complete")
-        sns.publish(TopicArn=topic, Subject="News pipeline monitor failed",
-                    Message="Check the monitor Lambda log for the failing check.")
+        sns.publish(
+            TopicArn=topic,
+            Subject="News pipeline monitor failed",
+            Message="Check the monitor Lambda log for the failing check.",
+        )
         raise

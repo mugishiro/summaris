@@ -1,6 +1,6 @@
 import { normaliseClusterSummary } from './cluster-helpers';
 import { mapSchemaCluster } from './data-sources/api';
-import { clusterSummarySchema } from './schemas';
+import { clusterDetailResponseSchema } from './schemas';
 import type { ClusterSummary } from './types';
 
 const POLL_DELAYS = [1000, 2000, 4000, 8000, 10000];
@@ -13,9 +13,15 @@ export function recentSummaries(): Map<string, number> {
   try {
     const entries = JSON.parse(sessionStorage.getItem(STORAGE_KEY) ?? '[]');
     const now = Date.now();
-    return new Map(entries.filter(([id, until]: [string, number]) =>
-      typeof id === 'string' && Number.isFinite(until) && until > now && until <= now + RECENT_MS
-    ));
+    return new Map(
+      entries.filter(
+        ([id, until]: [string, number]) =>
+          typeof id === 'string' &&
+          Number.isFinite(until) &&
+          until > now &&
+          until <= now + RECENT_MS
+      )
+    );
   } catch {
     return new Map();
   }
@@ -36,25 +42,24 @@ export async function requestDetail(id: string, method: 'GET' | 'POST', signal: 
     method,
     cache: 'no-store',
     keepalive: method === 'POST',
-    signal,
+    signal
   });
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`Detail request failed (${response.status})`);
   const raw = await response.json();
-  const cluster = clusterSummarySchema.parse(raw?.cluster ?? raw?.data ?? raw);
+  const cluster = clusterDetailResponseSchema.parse(raw);
+  if (!cluster) return null;
   if (cluster.id !== id) throw new Error('Unexpected article ID');
   return normaliseClusterSummary(mapSchemaCluster(cluster));
 }
 
-export function watchSummary(
-  article: ClusterSummary,
-  onFinish: (result: ClusterSummary) => void,
-) {
+export function watchSummary(article: ClusterSummary, onFinish: (result: ClusterSummary) => void) {
   let timer: number;
   let controller: AbortController | null = null;
   let attempts = 0;
 
-  const fail = (reason: string) => onFinish({ ...article, detailStatus: 'failed', detailFailureReason: reason });
+  const fail = (reason: string) =>
+    onFinish({ ...article, detailStatus: 'failed', detailFailureReason: reason });
   const schedule = () => {
     if (document.hidden) return;
     timer = window.setTimeout(poll, POLL_DELAYS[Math.min(attempts, POLL_DELAYS.length - 1)]);

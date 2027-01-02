@@ -19,6 +19,10 @@ def test_lambda_package_is_self_contained(name, tmp_path):
     # Run from an extracted archive without the checkout or installed packages.
     with zipfile.ZipFile(BACKEND.parent / "dist" / f"{name}.zip") as archive:
         assert archive.read("handler.py") == (LAMBDAS / name / "handler.py").read_bytes()
+        assert archive.read("sources.json") == (BACKEND.parent / "sources.json").read_bytes()
+        for helper in (LAMBDAS / name).glob("*.py"):
+            if helper.name != "handler.py":
+                assert archive.read(f"backend/lambdas/{name}/{helper.name}") == helper.read_bytes()
         for directory in ("shared", "services"):
             included = name in {"queue_worker", "summarizer"} or directory == "shared"
             for source in (BACKEND / directory).glob("*.py"):

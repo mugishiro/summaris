@@ -1,0 +1,139 @@
+[
+  {
+    "id": "nhk-news",
+    "name": "NHK News",
+    "url": "https://news.web.nhk/newsweb/",
+    "feed_url": "https://news.web.nhk/n-data/conf/na/rss/cat0.xml",
+    "default_topics": [
+      "国内",
+      "社会"
+    ],
+    "region": "domestic",
+    "hosts": [
+      "news.web.nhk",
+      "www3.nhk.or.jp",
+      "www.nhk.or.jp"
+    ]
+  },
+  {
+    "id": "bbc-world",
+    "name": "BBC World News",
+    "url": "https://www.bbc.com/news/world",
+    "feed_url": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "default_topics": [
+      "国際",
+      "世界"
+    ],
+    "region": "europe",
+    "hosts": [
+      "www.bbc.com",
+      "bbc.com",
+      "www.bbc.co.uk",
+      "bbc.co.uk"
+    ]
+  },
+  {
+    "id": "al-jazeera-english",
+    "name": "Al Jazeera English",
+    "url": "https://www.aljazeera.com/",
+    "feed_url": "https://www.aljazeera.com/xml/rss/all.xml",
+    "default_topics": [
+      "国際",
+      "中東"
+    ],
+    "region": "middle-east",
+    "hosts": [
+      "www.aljazeera.com",
+      "aljazeera.com"
+    ]
+  },
+  {
+    "id": "dw-world",
+    "name": "Deutsche Welle World",
+    "url": "https://www.dw.com/en/world",
+    "feed_url": "https://rss.dw.com/rdf/rss-en-world",
+    "default_topics": [
+      "国際",
+      "ヨーロッパ"
+    ],
+    "region": "europe",
+    "hosts": [
+      "www.dw.com",
+      "dw.com"
+    ]
+  },
+  {
+    "id": "el-pais",
+    "name": "EL PAÍS",
+    "url": "https://elpais.com/",
+    "feed_url": "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada",
+    "default_topics": [
+      "国際",
+      "スペイン"
+    ],
+    "region": "europe",
+    "hosts": [
+      "www.elpais.com",
+      "elpais.com"
+    ]
+  },
+  {
+    "id": "straits-times",
+    "name": "The Straits Times",
+    "url": "https://www.straitstimes.com/news/world",
+    "feed_url": "https://www.straitstimes.com/news/world/rss.xml",
+    "default_topics": [
+      "国際",
+      "アジア"
+    ],
+    "region": "asia",
+    "hosts": [
+      "www.straitstimes.com",
+      "straitstimes.com"
+    ]
+  },
+  {
+    "id": "times-of-india",
+    "name": "The Times of India",
+    "url": "https://timesofindia.indiatimes.com/",
+    "feed_url": "https://timesofindia.indiatimes.com/rssfeedstopstories.cms",
+    "default_topics": [
+      "国際",
+      "インド"
+    ],
+    "region": "asia",
+    "hosts": [
+      "timesofindia.indiatimes.com",
+      "www.timesofindia.indiatimes.com"
+    ]
+  },
+  {
+    "id": "africanews",
+    "name": "Africanews",
+    "url": "https://www.africanews.com/",
+    "feed_url": "https://www.africanews.com/feed/rss",
+    "default_topics": [
+      "国際",
+      "アフリカ"
+    ],
+    "region": "africa",
+    "hosts": [
+      "www.africanews.com"
+    ]
+  },
+  {
+    "id": "allafrica-latest",
+    "name": "AllAfrica Latest",
+    "url": "https://allafrica.com/latest/",
+    "feed_url": "https://allafrica.com/tools/headlines/rdf/latest/headlines.rdf",
+    "default_topics": [
+      "国際",
+      "アフリカ"
+    ],
+    "region": "africa",
+    "hosts": [
+      "www.allafrica.com",
+      "allafrica.com"
+    ]
+  }
+]

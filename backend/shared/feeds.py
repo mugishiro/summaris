@@ -1,31 +1,32 @@
-"""Feed fallbacks for scheduled ingestion and on-demand article recovery."""
+"""Publisher metadata shared with the browser and the optional SSR frontend."""
+import json
+from pathlib import Path
 from urllib.parse import urlparse
 
-NHK_FEED = "https://news.web.nhk/n-data/conf/na/rss/cat0.xml"
-KNOWN_FEEDS = {
-    "www.africanews.com": "https://www.africanews.com/feed/rss",
-    "www.bbc.com": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "bbc.com": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "www.bbc.co.uk": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "bbc.co.uk": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "news.web.nhk": NHK_FEED,
-    "www3.nhk.or.jp": NHK_FEED,
-    "www.nhk.or.jp": NHK_FEED,
-    "www.aljazeera.com": "https://www.aljazeera.com/xml/rss/all.xml",
-    "aljazeera.com": "https://www.aljazeera.com/xml/rss/all.xml",
-    "www.dw.com": "https://rss.dw.com/rdf/rss-en-world",
-    "dw.com": "https://rss.dw.com/rdf/rss-en-world",
-    "www.elpais.com": "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada",
-    "elpais.com": "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada",
-    "www.straitstimes.com": "https://www.straitstimes.com/news/world/rss.xml",
-    "straitstimes.com": "https://www.straitstimes.com/news/world/rss.xml",
-    "timesofindia.indiatimes.com": "https://timesofindia.indiatimes.com/rssfeedstopstories.cms",
-    "www.timesofindia.indiatimes.com": "https://timesofindia.indiatimes.com/rssfeedstopstories.cms",
-    "www.allafrica.com": "https://allafrica.com/tools/headlines/rdf/latest/headlines.rdf",
-    "allafrica.com": "https://allafrica.com/tools/headlines/rdf/latest/headlines.rdf",
-}
+_catalog_file = Path(__file__).resolve().parents[2] / "sources.json"
+_sources = json.loads(_catalog_file.read_text(encoding="utf-8"))
+SOURCE_CATALOG = {source["id"]: source for source in _sources}
+KNOWN_FEEDS = {host: source["feed_url"] for source in _sources for host in source["hosts"]}
+
+
+def source_metadata(source_id: str) -> dict:
+    metadata = SOURCE_CATALOG.get(source_id)
+    if metadata:
+        return metadata
+
+    readable = source_id.replace("-", " ").replace("_", " ").title()
+    return {
+        "id": source_id,
+        "name": readable,
+        "url": "",
+        "feed_url": None,
+        "default_topics": ["general"],
+    }
+
 
 def resolve_feed_url(article_url: str | None, endpoint_url: str | None) -> str | None:
-    if endpoint_url and urlparse(endpoint_url).path.lower().endswith((".xml", ".rss", ".atom", ".rdf")):
+    if endpoint_url and urlparse(endpoint_url).path.lower().endswith(
+        (".xml", ".rss", ".atom", ".rdf")
+    ):
         return endpoint_url
     return KNOWN_FEEDS.get(urlparse(article_url or "").hostname, endpoint_url)

@@ -6,8 +6,10 @@ import { fileURLToPath } from 'node:url';
 const frontend = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const root = path.dirname(frontend);
 await mkdir(path.join(root, 'build'), { recursive: true });
-const staging = await mkdtemp(path.join(root, 'build', 'static-frontend-'));
+const temp = await mkdtemp(path.join(root, 'build', 'static-frontend-'));
+const staging = path.join(temp, 'frontend');
 try {
+  await cp(path.join(root, 'sources.json'), path.join(temp, 'sources.json'));
   await cp(frontend, staging, {
     recursive: true,
     filter: (source) => !['node_modules', '.next', 'out', 'coverage'].includes(path.basename(source))
@@ -30,5 +32,5 @@ try {
   await cp(path.join(staging, 'out'), output, { recursive: true });
   console.log(`Static site built in ${output}`);
 } finally {
-  await rm(staging, { recursive: true, force: true });
+  await rm(temp, { recursive: true, force: true });
 }

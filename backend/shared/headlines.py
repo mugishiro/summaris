@@ -5,10 +5,11 @@ import hashlib
 import json
 import logging
 import re
-import time
 from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
+
+from backend.shared.usage import reserve_attempt
 
 LOGGER = logging.getLogger(__name__)
 JAPANESE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
@@ -53,7 +54,9 @@ def valid_translation(value: Any) -> bool:
 
 def cached_translation(existing: dict[str, Any], title: str) -> str | None:
     translated = existing.get("headline_translated")
-    if existing.get("headline_translation_hash") == title_hash(title) and valid_translation(translated):
+    if existing.get("headline_translation_hash") == title_hash(title) and valid_translation(
+        translated
+    ):
         return translated.strip()
     return None
 
@@ -64,16 +67,8 @@ def _reserve_translation(usage_table: Any, daily_limit: int) -> bool:
     if usage_table is None or daily_limit <= 0:
         LOGGER.warning("Headline translation budget is not configured")
         return False
-    now = int(time.time())
-    day = time.strftime("%Y-%m-%d", time.gmtime(now))
     try:
-        usage_table.update_item(
-            Key={"pk": "USAGE#TITLE_TRANSLATIONS", "sk": day},
-            UpdateExpression="SET expires_at = :expires ADD #count :one",
-            ConditionExpression="attribute_not_exists(#count) OR #count < :limit",
-            ExpressionAttributeNames={"#count": "count"},
-            ExpressionAttributeValues={":expires": now + 172800, ":one": 1, ":limit": daily_limit},
-        )
+        reserve_attempt(usage_table, "TITLE_TRANSLATIONS", daily_limit)
     except (ClientError, BotoCoreError) as exc:
         code = getattr(exc, "response", {}).get("Error", {}).get("Code")
         LOGGER.warning("Headline translation budget unavailable: %s", code or type(exc).__name__)
@@ -81,7 +76,9 @@ def _reserve_translation(usage_table: Any, daily_limit: int) -> bool:
     return True
 
 
-def translate_headline(title: str, *, client: Any, model_id: str, usage_table: Any, daily_limit: int) -> str | None:
+def translate_headline(
+    title: str, *, client: Any, model_id: str, usage_table: Any, daily_limit: int
+) -> str | None:
     original = title.strip()
     if not original:
         return None
@@ -97,18 +94,24 @@ def translate_headline(title: str, *, client: Any, model_id: str, usage_table: A
         response = client.converse(
             modelId=model_id,
             system=[{"text": SYSTEM_PROMPT}],
-            messages=[{"role": "user", "content": [{"text": json.dumps(data, ensure_ascii=False)}]}],
+            messages=[
+                {"role": "user", "content": [{"text": json.dumps(data, ensure_ascii=False)}]}
+            ],
             inferenceConfig={"maxTokens": MAX_OUTPUT_TOKENS, "temperature": 0.00001},
         )
         if response.get("stopReason") != "end_turn":
             LOGGER.warning("Headline translation did not finish: %s", response.get("stopReason"))
             return None
         text = "".join(
-            part.get("text", "") for part in response.get("output", {}).get("message", {}).get("content", [])
+            part.get("text", "")
+            for part in response.get("output", {}).get("message", {}).get("content", [])
         ).strip()
         if valid_translation(text):
             return text
         LOGGER.warning("Headline translation returned an invalid title")
     except (ClientError, BotoCoreError) as exc:
-        LOGGER.warning("Headline translation failed: %s", getattr(exc, "response", {}).get("Error", {}).get("Code") or type(exc).__name__)
+        LOGGER.warning(
+            "Headline translation failed: %s",
+            getattr(exc, "response", {}).get("Error", {}).get("Code") or type(exc).__name__,
+        )
     return None

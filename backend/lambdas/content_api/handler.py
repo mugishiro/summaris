@@ -19,111 +19,65 @@ import os
 import re
 import time
 import uuid
-from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 import boto3
 from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from backend.shared.article_index import PUBLIC, visibility
-from backend.shared.feeds import NHK_FEED
-from backend.shared.url import ensure_source_link
-from backend.shared.detail import mark_failed
+from backend.shared.article_index import PUBLIC
+from backend.shared.config import optional_int
+from backend.lambdas.content_api.presentation import (
+    compact_article,
+    epoch_seconds,
+    format_epoch,
+    public_article,
+)
+from backend.shared.feeds import source_metadata
+from backend.shared.detail import claim_request, mark_failed
 
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
 
 
-def _safe_int_env(key: str, default: int) -> int:
-    value = os.getenv(key)
-    if value is None or not value.strip():
-        return default
-    try:
-        return int(value)
-    except ValueError:
-        LOGGER.warning("Invalid integer for %s=%s; using default %s", key, value, default)
-        return default
-
-
 SUMMARY_TABLE_NAME = os.getenv("SUMMARY_TABLE_NAME", "")
 ARTICLE_INDEX_NAME = os.getenv("ARTICLE_INDEX_NAME")
-DEFAULT_LIMIT = _safe_int_env("API_CLUSTER_LIMIT", 0)  # 0 or negative => unlimited
-DETAIL_TTL_SECONDS = _safe_int_env("DETAIL_TTL_SECONDS", 43200)
-DETAIL_PENDING_TIMEOUT_SECONDS = _safe_int_env("DETAIL_PENDING_TIMEOUT_SECONDS", 900)
+DEFAULT_LIMIT = optional_int("API_CLUSTER_LIMIT", 0)  # 0 or negative => unlimited
 ALERT_TOPIC_ARN = (os.getenv("ALERT_TOPIC_ARN") or "").strip()
 
 DYNAMODB = boto3.resource("dynamodb")
 LAMBDA_CLIENT: Optional[Any] = None
 SNS_CLIENT = boto3.client("sns") if ALERT_TOPIC_ARN else None
 
-SOURCE_CATALOG: Dict[str, Dict[str, Any]] = {
-    "nhk-news": {
-        "id": "nhk-news",
-        "name": "NHK News",
-        "url": "https://news.web.nhk/newsweb/",
-        "feed_url": NHK_FEED,
-        "default_topics": ["国内", "社会"],
-    },
-    "bbc-world": {
-        "id": "bbc-world",
-        "name": "BBC World News",
-        "url": "https://www.bbc.com/news/world",
-        "feed_url": "https://feeds.bbci.co.uk/news/world/rss.xml",
-        "default_topics": ["国際", "世界"],
-    },
-    "al-jazeera-english": {
-        "id": "al-jazeera-english",
-        "name": "Al Jazeera English",
-        "url": "https://www.aljazeera.com/",
-        "feed_url": "https://www.aljazeera.com/xml/rss/all.xml",
-        "default_topics": ["国際", "中東"],
-    },
-    "dw-world": {
-        "id": "dw-world",
-        "name": "Deutsche Welle World",
-        "url": "https://www.dw.com/en/world",
-        "feed_url": "https://rss.dw.com/rdf/rss-en-world",
-        "default_topics": ["国際", "ヨーロッパ"],
-    },
-    "el-pais": {
-        "id": "el-pais",
-        "name": "EL PAÍS",
-        "url": "https://elpais.com/",
-        "feed_url": "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada",
-        "default_topics": ["国際", "スペイン"],
-    },
-    "straits-times": {
-        "id": "straits-times",
-        "name": "The Straits Times",
-        "url": "https://www.straitstimes.com/news/world",
-        "feed_url": "https://www.straitstimes.com/news/world/rss.xml",
-        "default_topics": ["国際", "アジア"],
-    },
-    "times-of-india": {
-        "id": "times-of-india",
-        "name": "The Times of India",
-        "url": "https://timesofindia.indiatimes.com/",
-        "feed_url": "https://timesofindia.indiatimes.com/rssfeedstopstories.cms",
-        "default_topics": ["国際", "インド"],
-    },
-    "africanews": {
-        "id": "africanews",
-        "name": "Africanews",
-        "url": "https://www.africanews.com/",
-        "feed_url": "https://www.africanews.com/feed/rss",
-        "default_topics": ["国際", "アフリカ"],
-    },
-    "allafrica-latest": {
-        "id": "allafrica-latest",
-        "name": "AllAfrica Latest",
-        "url": "https://allafrica.com/latest/",
-        "feed_url": "https://allafrica.com/tools/headlines/rdf/latest/headlines.rdf",
-        "default_topics": ["国際", "アフリカ"],
-    },
-}
 
-MOCK_SUMMARY_FALLBACK = "本文から要約を取得できませんでした。"
+def handle(event: dict, _context) -> dict:
+    context = event.get("requestContext") or {}
+    http = context.get("http") or {}
+    method = http.get("method", "GET").upper()
+    path = http.get("path") or event.get("rawPath") or "/"
+    LOGGER.info("Received request method=%s path=%s", method, path)
+    if method not in {"GET", "POST"}:
+        return _response(405, {"message": "Method not allowed"})
+
+    parts = [segment for segment in path.split("/") if segment]
+    if parts and parts[0] == context.get("stage"):
+        parts = parts[1:]
+
+    match parts:
+        case [] | ["clusters"]:
+            return list_response(event.get("queryStringParameters") or {}, cache=method == "GET")
+        case ["clusters", cluster_id, "summaries" | "detail"] if method == "POST":
+            return _handle_detail_request(cluster_id)
+        case ["clusters", cluster_id] | ["clusters", cluster_id, "summaries" | "detail"]:
+            return article_response(cluster_id)
+        case _:
+            return _response(404, {"message": "Not Found"})
+
+
+def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
+    if isinstance(event, str):
+        event = json.loads(event)
+    return handle(event, context)
 
 
 def _table():
@@ -145,237 +99,17 @@ def _publish_alert(message: str, *, subject: str = "Detail generation failure") 
         LOGGER.warning("Failed to publish alert: %s", exc)
 
 
-def _normalise_id(value: Optional[str], prefix: str) -> str:
-    if not value:
-        return ""
-    return value[len(prefix) :] if value.startswith(prefix) else value
-
-
-def _get_source_metadata(source_id: str) -> Dict[str, Any]:
-    metadata = SOURCE_CATALOG.get(source_id)
-    if metadata:
-        return metadata
-
-    readable = source_id.replace("-", " ").replace("_", " ").title()
-    return {
-        "id": source_id,
-        "name": readable,
-        "url": "",
-        "feed_url": None,
-        "default_topics": ["general"],
-    }
-
-
-def _derive_summary_long(summaries: Dict[str, Any]) -> str:
-    if not summaries:
-        return ""
-    for key in ("summary_long", "summary"):
-        value = summaries.get(key)
-        if isinstance(value, str):
-            text = value.strip()
-            if text:
-                return text
-    return ""
-
-
-def _clean_optional_str(value: Any) -> Optional[str]:
-    if value is None:
-        return None
-    if isinstance(value, str):
-        text = value.strip()
-        return text or None
-    text = str(value).strip()
-    return text or None
-
-
-def _detect_languages(summary: str) -> Optional[List[str]]:
-    if not summary:
-        return None
-    has_japanese = any("\u3040" <= char <= "\u30ff" or "\u4e00" <= char <= "\u9faf" for char in summary)
-    has_latin = any("A" <= char <= "Z" or "a" <= char <= "z" for char in summary)
-    languages: List[str] = []
-    if has_japanese:
-        languages.append("日本語")
-    if has_latin:
-        languages.append("英語")
-    return languages or None
-
-
-def _derive_importance(updated_at: float, summary_long: str) -> str:
-    now = time.time()
-    age_hours = (now - updated_at) / 3600
-
-    if summary_long and "要約を生成できませんでした" in summary_long:
-        return "low"
-
-    if age_hours <= 6:
-        return "high"
-    if age_hours <= 24:
-        return "medium"
-
-    return "low"
-
-
-def _derive_topics(source_id: str) -> List[str]:
-    metadata = _get_source_metadata(source_id)
-    return list(metadata.get("default_topics", []))
-
-
-JP_TEXT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
-
-
-def _extract_japanese_lines(text: str) -> str:
-    if not text:
-        return ""
-    segments = [segment.strip() for segment in text.splitlines() if segment.strip()]
-    japanese_segments = [segment for segment in segments if JP_TEXT_RE.search(segment)]
-    if japanese_segments:
-        return "\n".join(japanese_segments)
-    return text.strip()
-
-
-def _maybe_epoch_seconds(value: Any) -> Optional[float]:
-    if value is None:
-        return None
-    if isinstance(value, Decimal):
-        return float(value)
-    if isinstance(value, (int, float)):
-        return float(value)
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _to_epoch_seconds(value: Any) -> float:
-    if isinstance(value, Decimal):
-        return float(value)
-    if isinstance(value, (int, float)):
-        return float(value)
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return float(time.time())
-
-
-def _format_epoch(value: Any) -> Optional[str]:
-    epoch = _maybe_epoch_seconds(value)
-    if epoch is None or epoch <= 0:
-        return None
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
-
-
-def _body_source(raw_item: Dict[str, Any]) -> str:
-    metrics = raw_item.get("metrics") or {}
-    if metrics.get("body_unavailable"):
-        return "headline_only"
-    if metrics.get("fallback") == "rss":
-        return "rss"
-    # Older records sometimes list RSS even when the longer page text won.
-    if "fetch_seconds" in metrics and "rss" not in (metrics.get("sources") or []):
-        return "article"
-    return "unknown"
-
-
-def _marshall_item(raw_item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    if visibility(raw_item, time.time()) != "public":
-        return None
-    body_source = _body_source(raw_item)
-    source_id = _normalise_id(raw_item.get("pk"), "SOURCE#")
-    item_id = _normalise_id(raw_item.get("sk"), "ITEM#")
-
-    summaries = raw_item.get("summaries") or {}
-    summary_long = _derive_summary_long(summaries)
-
-    created_at_epoch = _to_epoch_seconds(raw_item.get("created_at"))
-    updated_at_epoch = _to_epoch_seconds(raw_item.get("updated_at"))
-    if updated_at_epoch == 0 and created_at_epoch != 0:
-        updated_at_epoch = created_at_epoch
-    if created_at_epoch == 0:
-        created_at_epoch = updated_at_epoch if updated_at_epoch != 0 else int(time.time())
-    if updated_at_epoch == 0:
-        updated_at_epoch = created_at_epoch
-    created_at_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created_at_epoch))
-    updated_at_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(updated_at_epoch))
-
-    metadata = _get_source_metadata(source_id)
-    raw_article_link = raw_item.get("link")
-    article_url = raw_article_link or metadata.get("url", "")
-    site_url = metadata.get("url", "") or None
-    adjusted_article_url = ensure_source_link(source_id, raw_article_link or article_url)
-    article_href = adjusted_article_url or raw_article_link
-    article_title = _clean_optional_str(raw_item.get("title")) or metadata.get("name")
-    headline_translated = raw_item.get("headline_translated")
-    detail_status_raw = _clean_optional_str(raw_item.get("detail_status"))
-    detail_status = detail_status_raw
-    # The Summarizer can time out before it records a failure. Legacy pending rows
-    # without a timestamp are also reclaimable on the next explicit POST.
-    requested = _maybe_epoch_seconds(raw_item.get("detail_requested_at"))
-    timed_out = detail_status == "pending" and (
-        requested is None or (DETAIL_PENDING_TIMEOUT_SECONDS > 0
-                              and requested + DETAIL_PENDING_TIMEOUT_SECONDS <= time.time())
-    )
-    if timed_out or (detail_status == "ready" and (
-        not summary_long.strip() or "要約を生成できませんでした" in summary_long
-    )):
-        detail_status = "failed"
-    expires_epoch = _maybe_epoch_seconds(raw_item.get("detail_expires_at"))
-    if (
-        detail_status == "ready"
-        and DETAIL_TTL_SECONDS > 0
-        and expires_epoch is not None
-        and expires_epoch <= time.time()
-    ):
-        detail_status = "stale"
-    detail_failure_reason = "timeout" if timed_out else _clean_optional_str(raw_item.get("detail_failure_reason"))
-
-    is_ready = detail_status in {"ready", "stale"}
-
-    summary_long_ready = summary_long.strip()
-    resolved_summary_long = ""
-    if is_ready:
-        resolved_summary_long = _extract_japanese_lines(summary_long_ready)
-    else:
-        resolved_summary_long = ""
-
-    return {
-        "id": item_id,
-        "headline": raw_item.get("title") or "(タイトル不明)",
-        "summaryLong": resolved_summary_long,
-        "headlineJa": headline_translated or None,
-        "bodySource": body_source,
-        "createdAt": created_at_iso,
-        "updatedAt": updated_at_iso,
-        "publishedAt": _clean_optional_str(raw_item.get("published_at")),
-        "importance": _derive_importance(updated_at_epoch, resolved_summary_long),
-        "topics": _derive_topics(source_id),
-        "languages": _detect_languages(resolved_summary_long),
-        "detailStatus": detail_status,
-        "detailRequestedAt": _format_epoch(raw_item.get("detail_requested_at")),
-        "detailReadyAt": _format_epoch(raw_item.get("detail_ready_at")),
-        "detailExpiresAt": _format_epoch(raw_item.get("detail_expires_at")),
-        "detailFailedAt": _format_epoch(raw_item.get("detail_failed_at")),
-        "detailFailureReason": detail_failure_reason,
-        "sources": [
-            {
-                "id": metadata["id"],
-                "name": metadata["name"],
-                "url": (adjusted_article_url or article_url or site_url or ""),
-                "articleUrl": article_href or None,
-                "articleTitle": article_title,
-                "siteUrl": site_url,
-            }
-        ],
-    }
-
-
 def _list_clusters(limit: int) -> List[Dict[str, Any]]:
     table = _table()
     items: List[Dict[str, Any]] = []
     params: Dict[str, Any] = {}
     if ARTICLE_INDEX_NAME:
-        params.update(IndexName=ARTICLE_INDEX_NAME, KeyConditionExpression=Key("list_pk").eq(PUBLIC),
-                      FilterExpression=Attr("expires_at").not_exists() | Attr("expires_at").gt(int(time.time())))
+        params.update(
+            IndexName=ARTICLE_INDEX_NAME,
+            KeyConditionExpression=Key("list_pk").eq(PUBLIC),
+            FilterExpression=Attr("expires_at").not_exists()
+            | Attr("expires_at").gt(int(time.time())),
+        )
     while True:
         if ARTICLE_INDEX_NAME:
             if limit > 0:
@@ -385,7 +119,7 @@ def _list_clusters(limit: int) -> List[Dict[str, Any]]:
             # Existing deployments can keep serving the list during the backfill.
             response = table.scan(**params)
         for record in response.get("Items", []):
-            cluster = _marshall_item(record)
+            cluster = public_article(record)
             if cluster:
                 items.append(cluster)
         # TTL deletion is asynchronous. Expired rows do not consume the limit.
@@ -404,33 +138,24 @@ def _list_clusters(limit: int) -> List[Dict[str, Any]]:
     return items[:limit] if limit > 0 else items
 
 
-def _compact_item(item):
-    """Omit only fields the static client already derives from other fields."""
-    compact = {k: v for k, v in item.items() if v is not None and v != ""}
-    sources = []
-    for original in item["sources"]:
-        source = {k: v for k, v in original.items() if v is not None}
-        if source.get("articleUrl") == source.get("url"):
-            source.pop("articleUrl", None)
-        if source.get("articleTitle") == item["headline"]:
-            source.pop("articleTitle")
-        sources.append(source)
-    compact["sources"] = sources
-    return compact
-
-
-def _find_cluster_record(cluster_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+def _find_cluster_record(
+    cluster_id: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     # Dispatcher IDs end in a URL digest. Source names can contain hyphens.
     match = re.fullmatch(r"([a-zA-Z0-9_-]+)-[0-9a-f]{32}", cluster_id)
     if not match:
         return None, None
-    record = _table().get_item(
-        Key={"pk": f"SOURCE#{match.group(1)}", "sk": f"ITEM#{cluster_id}"},
-        ConsistentRead=True,
-    ).get("Item")
+    record = (
+        _table()
+        .get_item(
+            Key={"pk": f"SOURCE#{match.group(1)}", "sk": f"ITEM#{cluster_id}"},
+            ConsistentRead=True,
+        )
+        .get("Item")
+    )
     if not record:
         return None, None
-    return _marshall_item(record), record
+    return public_article(record), record
 
 
 def _load_cluster_by_id(cluster_id: str) -> Optional[Dict[str, Any]]:
@@ -466,42 +191,19 @@ def _start_detail_generation(
     if not summarizer_arn or not lambda_client:
         raise RuntimeError("Summarizer Lambda ARN is not configured")
 
-    source_id = _normalise_id(raw_item.get("pk"), "SOURCE#")
+    source_id = raw_item["pk"].removeprefix("SOURCE#")
     if not source_id:
         raise RuntimeError("Unable to determine source id for cluster detail generation")
 
-    metadata = _get_source_metadata(source_id)
+    metadata = source_metadata(source_id)
     feed_url = metadata.get("feed_url") or metadata.get("url")
     table = _table()
     requested_at = int(time.time())
 
     attempt = uuid.uuid4().hex
     key = {"pk": raw_item["pk"], "sk": raw_item["sk"]}
-    # Claim only the snapshot we inspected. Two callers may both observe
-    # a timed-out request, but only one can replace its attempt ID.
-    condition = ["attribute_exists(pk)"]
-    values = {":pending": "pending", ":now": requested_at, ":attempt": attempt}
-    for field in ("detail_status", "detail_request_id", "detail_requested_at", "detail_ready_at"):
-        if field in raw_item:
-            condition.append(f"{field} = :{field}")
-            values[f":{field}"] = raw_item[field]
-        else:
-            condition.append(f"attribute_not_exists({field})")
-    try:
-        table.update_item(
-            Key=key,
-            UpdateExpression=(
-                "SET detail_status = :pending, detail_requested_at = :now, detail_request_id = :attempt "
-                "REMOVE detail_failed_at, detail_failure_reason, detail_started_at"
-            ),
-            ConditionExpression=" AND ".join(condition),
-            ExpressionAttributeValues=values,
-        )
-    except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-            LOGGER.info("Detail generation already pending for cluster %s", cluster["id"])
-            return False, None
-        raise
+    if not claim_request(table, raw_item, attempt, requested_at):
+        return False, None
 
     # Summarizer reads the current article when it claims the attempt.
     execution_input = {
@@ -522,11 +224,18 @@ def _start_detail_generation(
     except (ClientError, BotoCoreError, RuntimeError) as exc:
         if mark_failed(table, key, attempt, "summarizer_invoke_failed"):
             _publish_alert(f"Failed to invoke Summarizer for {cluster['id']}")
-        LOGGER.exception("Failed to invoke Summarizer Lambda for cluster %s: %s", cluster["id"], exc)
+        LOGGER.exception(
+            "Failed to invoke Summarizer Lambda for cluster %s: %s", cluster["id"], exc
+        )
         raise
 
-    cluster.update(detailStatus="pending", detailRequestedAt=_format_epoch(requested_at),
-                   detailFailedAt=None, detailFailureReason=None, summaryLong="")
+    cluster.update(
+        detailStatus="pending",
+        detailRequestedAt=format_epoch(requested_at),
+        detailFailedAt=None,
+        detailFailureReason=None,
+        summaryLong="",
+    )
     request_id = (response.get("ResponseMetadata") or {}).get("RequestId")
     return True, request_id
 
@@ -555,24 +264,34 @@ def _handle_detail_request(cluster_id: str) -> Dict[str, Any]:
 
     status = cluster["detailStatus"]
     if status in {"ready", "pending"}:
-        return _response(200 if status == "ready" else 202, {
-            "status": status, "detailStatus": status, "cluster": cluster,
-        })
+        return _response(
+            200 if status == "ready" else 202,
+            {
+                "status": status,
+                "detailStatus": status,
+                "cluster": cluster,
+            },
+        )
 
     if status == "failed":
-        failed_at = _maybe_epoch_seconds(record.get("detail_failed_at")) or 0
+        failed_at = epoch_seconds(record.get("detail_failed_at")) or 0
         retry_at = failed_at + 30
         if cluster["detailFailureReason"] == "daily_limit":
             retry_at = (int(failed_at) // 86400 + 1) * 86400
         if time.time() < retry_at:
-            return _response(200, {"status": "failed", "detailStatus": "failed", "cluster": cluster})
+            return _response(
+                200, {"status": "failed", "detailStatus": "failed", "cluster": cluster}
+            )
 
     summarizer_arn, lambda_client = _get_summarizer_client()
     if not summarizer_arn or not lambda_client:
         return _response(500, {"message": "Detail generation pipeline is not configured"})
     try:
         started, invocation_request_id = _start_detail_generation(
-            cluster, record, summarizer_arn=summarizer_arn, lambda_client=lambda_client,
+            cluster,
+            record,
+            summarizer_arn=summarizer_arn,
+            lambda_client=lambda_client,
         )
         if not started:
             # A concurrent request claimed or completed the job.
@@ -580,76 +299,51 @@ def _handle_detail_request(cluster_id: str) -> Dict[str, Any]:
             if not current:
                 return _response(404, {"message": "Cluster not found"})
             state = current["detailStatus"]
-            return _response(202 if state == "pending" else 200, {
-                "status": state, "detailStatus": state, "cluster": current,
-            })
+            return _response(
+                202 if state == "pending" else 200,
+                {
+                    "status": state,
+                    "detailStatus": state,
+                    "cluster": current,
+                },
+            )
     except (RuntimeError, ClientError, BotoCoreError):
         LOGGER.exception("Failed to start detail generation for cluster %s", cluster_id)
         return _response(500, {"message": "Failed to start detail generation"})
 
-    return _response(202, {
-        "status": "refreshing" if status == "stale" else "started",
-        # Keep the existing HTTP field for clients that trace asynchronous calls.
-        "detailStatus": "pending", "cluster": cluster, "workerRequestId": invocation_request_id,
-    })
+    return _response(
+        202,
+        {
+            "status": "refreshing" if status == "stale" else "started",
+            # Keep the existing HTTP field for clients that trace asynchronous calls.
+            "detailStatus": "pending",
+            "cluster": cluster,
+            "workerRequestId": invocation_request_id,
+        },
+    )
 
 
-def handle(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
-    method = ((event.get("requestContext") or {}).get("http") or {}).get("method", "GET").upper()
-    raw_path = ((event.get("requestContext") or {}).get("http") or {}).get("path") or event.get("rawPath") or "/"
-
-    LOGGER.info("Received request method=%s path=%s", method, raw_path)
-
-    if method not in {"GET", "POST"}:
-        return _response(405, {"message": "Method not allowed"})
-
-    path_segments = [segment for segment in raw_path.split("/") if segment]
-    stage = (event.get("requestContext") or {}).get("stage")
-    if stage and path_segments and path_segments[0] == stage:
-        path_segments = path_segments[1:]
-
-    if len(path_segments) == 3 and path_segments[0] == "clusters" and path_segments[2] in {"summaries", "detail"}:
-        cluster_id = path_segments[1]
-        if method == "POST":
-            return _handle_detail_request(cluster_id)
-        if method == "GET":
-            cluster, _ = _find_cluster_record(cluster_id)
-            if not cluster:
-                return _response(404, {"message": "Cluster not found"})
-            return _response(200, {"cluster": cluster})
-        return _response(405, {"message": "Method not allowed"})
-
-    if not path_segments or path_segments == ["clusters"]:
-        query = event.get("queryStringParameters") or {}
-        limit_param = query.get("limit")
-        try:
-            limit = int(limit_param) if limit_param else DEFAULT_LIMIT
-        except ValueError:
-            limit = DEFAULT_LIMIT
-        try:
-            clusters = _list_clusters(limit)
-        except Exception as exc:  # pylint: disable=broad-except
-            LOGGER.exception("Failed to load clusters: %s", exc)
-            return _response(500, {"message": "Failed to load clusters"})
-        if query.get("view") == "compact":
-            clusters = [_compact_item(item) for item in clusters]
-        return _response(200, {"clusters": clusters}, cache_list=method == "GET")
-
-    if len(path_segments) == 2 and path_segments[0] == "clusters":
-        cluster_id = path_segments[1]
-        try:
-            cluster = _load_cluster_by_id(cluster_id)
-        except Exception as exc:  # pylint: disable=broad-except
-            LOGGER.exception("Failed to load cluster %s: %s", cluster_id, exc)
-            return _response(500, {"message": "Failed to load cluster"})
-        if not cluster:
-            return _response(404, {"message": "Cluster not found"})
-        return _response(200, {"cluster": cluster})
-
-    return _response(404, {"message": "Not Found"})
+def list_response(query: dict, *, cache: bool) -> dict:
+    try:
+        limit = int(query.get("limit") or DEFAULT_LIMIT)
+    except (TypeError, ValueError):
+        limit = DEFAULT_LIMIT
+    try:
+        clusters = _list_clusters(limit)
+    except Exception:
+        LOGGER.exception("Failed to load clusters")
+        return _response(500, {"message": "Failed to load clusters"})
+    if query.get("view") == "compact":
+        clusters = [compact_article(item) for item in clusters]
+    return _response(200, {"clusters": clusters}, cache_list=cache)
 
 
-def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
-    if isinstance(event, str):
-        event = json.loads(event)
-    return handle(event, context)
+def article_response(cluster_id: str) -> dict:
+    try:
+        cluster = _load_cluster_by_id(cluster_id)
+    except Exception:
+        LOGGER.exception("Failed to load cluster %s", cluster_id)
+        return _response(500, {"message": "Failed to load cluster"})
+    if not cluster:
+        return _response(404, {"message": "Cluster not found"})
+    return _response(200, {"cluster": cluster})

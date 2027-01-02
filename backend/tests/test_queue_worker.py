@@ -9,7 +9,7 @@ from botocore.exceptions import ClientError
 
 from backend.lambdas.content_api import handler as api
 from backend.lambdas.queue_worker import handler as worker
-from backend.lambdas.summarizer import handler as summarizer
+from backend.lambdas.summarizer import handler as summarizer, models
 from backend.services import postprocess as store
 from backend.shared.detail import mark_failed
 
@@ -42,14 +42,14 @@ def pipeline(news_db, monkeypatch):
     client.invoke.return_value = {"StatusCode": 202, "ResponseMetadata": {"RequestId": "invoke-id"}}
     monkeypatch.setenv("SUMMARIZER_LAMBDA_ARN", "summarizer")
     monkeypatch.setattr(api, "LAMBDA_CLIENT", client)
-    monkeypatch.setattr(summarizer, "SUMMARIZER_PROVIDER", "bedrock")
-    monkeypatch.setattr(summarizer, "SECRET_NAME", "")
-    monkeypatch.setattr(summarizer, "call_bedrock", Mock(return_value={
+    monkeypatch.setattr(models, "SUMMARIZER_PROVIDER", "bedrock")
+    monkeypatch.setattr(models, "SECRET_NAME", "")
+    monkeypatch.setattr(models, "call_bedrock", Mock(return_value={
         "content": [{"type": "text", "text": '{"summary_long":"日本語の要約です。"}'}],
     }))
     assert worker.handle(feed_event(), None)["processed"] == 1
     client.invoke.assert_not_called()
-    summarizer.call_bedrock.assert_not_called()
+    models.call_bedrock.assert_not_called()
     return client
 
 
@@ -72,7 +72,7 @@ def test_ingest_duplicate_and_detail_cache(news_db, pipeline, monkeypatch):
     assert pipeline.invoke.call_args.kwargs["InvocationType"] == "Event"
     assert "article_body" not in detail
     s3.get_object.assert_called_once_with(Bucket="archive", Key=f"raw/{SOURCE}/{ID}.txt")
-    assert "Archived article" in summarizer.call_bedrock.call_args.args[0].user
+    assert "Archived article" in models.call_bedrock.call_args.args[0].user
     s3.put_object.assert_not_called()
     assert worker.collector.fetch_body.call_count == 1
     assert summarizer.lambda_handler(detail, None)["status"] == "superseded"
@@ -103,7 +103,7 @@ def test_timeout_retry_and_late_results(news_db, pipeline):
 def test_failure_retries_after_cooldown(news_db, pipeline, monkeypatch):
     http()
     detail = json.loads(pipeline.invoke.call_args.kwargs["Payload"])
-    summarizer.call_bedrock.side_effect = RuntimeError("simulated failure")
+    models.call_bedrock.side_effect = RuntimeError("simulated failure")
     sns = Mock()
     monkeypatch.setattr(summarizer, "ALERT_TOPIC_ARN", "alerts")
     monkeypatch.setattr(summarizer, "sns_client", sns)
@@ -119,14 +119,14 @@ def test_failure_retries_after_cooldown(news_db, pipeline, monkeypatch):
 def test_daily_limit_and_empty_output(news_db, pipeline):
     http()
     detail = json.loads(pipeline.invoke.call_args.kwargs["Payload"])
-    summarizer.call_bedrock.side_effect = summarizer.DailySummaryLimitExceeded("quota")
+    models.call_bedrock.side_effect = summarizer.DailySummaryLimitExceeded("quota")
     summarizer.lambda_handler(detail, None)
     assert http()[1]["detailFailureReason"] == "daily_limit"
     news_db.update_item(Key=KEY, UpdateExpression="SET detail_failed_at = :t",
                          ExpressionAttributeValues={":t": int(time.time()) - 86400})
     assert http()[0] == 202
-    summarizer.call_bedrock.side_effect = None
-    summarizer.call_bedrock.return_value = {"content": [{"type": "text", "text": '{"summary_long":""}'}]}
+    models.call_bedrock.side_effect = None
+    models.call_bedrock.return_value = {"content": [{"type": "text", "text": '{"summary_long":""}'}]}
     assert summarizer.lambda_handler(json.loads(pipeline.invoke.call_args.kwargs["Payload"]), None)["status"] == "failed"
 
 
@@ -243,7 +243,7 @@ def test_summary_never_reorders_list_even_with_ties_and_limit(news_db, pipeline)
 
 
 def test_truncated_model_output_fails_without_caching(news_db, pipeline):
-    summarizer.call_bedrock.return_value = {
+    models.call_bedrock.return_value = {
         "content": [{"type": "text", "text": '{"summary_long":"日本で新たな'}],
     }
     assert http()[0] == 202
@@ -262,7 +262,7 @@ def test_direct_and_queued_summary_requests_do_not_run_in_worker(pipeline):
         worker.handle({"Records": [{"body": json.dumps(event)}]}, None)
     with pytest.raises(ValueError, match="summary request"):
         summarizer.lambda_handler(json.loads(feed_event()["Records"][0]["body"]), None)
-    summarizer.call_bedrock.assert_not_called()
+    models.call_bedrock.assert_not_called()
 
 
 def test_duplicate_invocation_does_not_spend_budget_twice(news_db, pipeline, monkeypatch):
@@ -273,11 +273,11 @@ def test_duplicate_invocation_does_not_spend_budget_twice(news_db, pipeline, mon
 
     def while_generating(prompt):
         assert summarizer.handle(detail, None)["status"] == "superseded"
-        return summarizer.call_bedrock.return_value
+        return models.call_bedrock.return_value
 
-    summarizer.call_bedrock.side_effect = while_generating
+    models.call_bedrock.side_effect = while_generating
     assert summarizer.handle(detail, None)["status"] == "stored"
-    summarizer.call_bedrock.assert_called_once()
+    models.call_bedrock.assert_called_once()
     rows = store.dynamodb.Table("news-status").scan()["Items"]
     assert [row["count"] for row in rows if row["pk"] == "USAGE#SUMMARIES"] == [1]
 
@@ -288,7 +288,7 @@ def test_expired_before_generation_skips_model(news_db, pipeline):
     news_db.update_item(Key=KEY, UpdateExpression="SET expires_at = :t",
                         ExpressionAttributeValues={":t": int(time.time()) - 1})
     assert summarizer.handle(detail, None)["status"] == "superseded"
-    summarizer.call_bedrock.assert_not_called()
+    models.call_bedrock.assert_not_called()
 
 
 def test_summarizer_invoke_failure_does_not_leave_pending(news_db, pipeline):
@@ -304,7 +304,7 @@ def test_article_fetch_failure_recorded_without_charging_model(pipeline, monkeyp
     monkeypatch.setattr(worker.collector, "_fetch_feed_entry_text", lambda *args: None)
     assert summarizer.handle(detail, None) == {"status": "failed", "reason": "collector_failed"}
     assert http("GET")[1]["detailFailureReason"] == "collector_failed"
-    summarizer.call_bedrock.assert_not_called()
+    models.call_bedrock.assert_not_called()
 
 
 def test_archive_miss_restores_body_from_stored_url(news_db, pipeline, monkeypatch):
@@ -331,7 +331,7 @@ def test_timed_out_attempt_with_start_marker_can_be_replaced(news_db, pipeline):
     current = json.loads(pipeline.invoke.call_args.kwargs["Payload"])
     assert summarizer.handle(old, None)["status"] == "superseded"
     assert summarizer.handle(current, None)["status"] == "stored"
-    summarizer.call_bedrock.assert_called_once()
+    models.call_bedrock.assert_called_once()
 
 
 def test_shared_cache_only_for_successful_listing(news_db, pipeline):

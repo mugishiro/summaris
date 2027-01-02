@@ -1,15 +1,5 @@
 import type { ClusterSummary } from './types';
 
-const JSON_FENCE_RE = /```(?:json)?\s*({[\s\S]*?})\s*```/i;
-const QUOTED_VALUE_RE = (key: string) =>
-  new RegExp(`"${key}"\\s*:\\s*"([^"\\\\]*(?:\\\\.[^"\\\\]*)*)"`, 'i');
-const JP_TEXT_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/;
-
-type ParsedSummaryPayload = {
-  summary?: string;
-  summaryLong?: string;
-};
-
 export type SourceGroup = {
   id: string;
   label: string;
@@ -50,241 +40,70 @@ export function compareByAcquisition(a: ClusterSummary, b: ClusterSummary): numb
   return delta || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
-function groupClustersBySourceInternal(clusters: ClusterSummary[]): SourceGroup[] {
-  const map = new Map<string, SourceGroup>();
-
-  clusters.forEach((cluster) => {
-    cluster.sources.forEach((source) => {
-      const id = source.id || 'unknown';
-      const label = source.name?.trim() || id;
-      const siteUrl = source.siteUrl || undefined;
-      const articleUrl = source.articleUrl || source.url || undefined;
-      if (!map.has(id)) {
-        map.set(id, {
-          id,
-          label,
-          url: siteUrl || undefined,
-          clusters: [],
-        });
-      }
-      const group = map.get(id)!;
-      if (!group.url && (siteUrl || articleUrl)) {
-        group.url = siteUrl || articleUrl;
-      }
-      group.clusters.push(cluster);
-    });
-  });
-
-  return Array.from(map.values()).map((group) => ({
-    ...group,
-    url:
-      group.url ??
-      group.clusters[0]?.sources.find((s) => s.id === group.id)?.siteUrl ??
-      group.clusters[0]?.sources.find((s) => s.id === group.id)?.url,
-  }));
-}
-
 export function groupClustersBySource(clusters: ClusterSummary[]): SourceGroup[] {
-  return groupClustersBySourceInternal(clusters).sort((a, b) =>
-    a.label.localeCompare(b.label, 'ja')
-  );
-}
-
-function decodeJsonLikeString(raw: string): string {
-  try {
-    const wrapped = `{"value":"${raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"}`;
-    const parsed = JSON.parse(wrapped) as { value: string };
-    return parsed.value.trim();
-  } catch {
-    return raw.replace(/\\n/gi, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
-  }
-}
-
-function stripStructuredArtifacts(raw?: string): string {
-  if (!raw) {
-    return '';
-  }
-  const withoutFence = raw.replace(JSON_FENCE_RE, '').trim();
-  return withoutFence
-    .replace(/^Here\s+(?:is|are)\s+the\s+(?:summarized\s+article|summary|summaries).*?:\s*/i, '')
-    .replace(/^Here\s+(?:is|are)\s+the\s+diff\s+points.*?:\s*/i, '')
-    .trim();
-}
-
-function parseStructuredJson(raw?: string): Record<string, unknown> | null {
-  if (!raw) {
-    return null;
-  }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return null;
-  }
-  const fenceMatch = JSON_FENCE_RE.exec(trimmed);
-  let candidate: string | null = null;
-  if (fenceMatch) {
-    candidate = fenceMatch[1];
-  } else {
-    const firstBrace = trimmed.indexOf('{');
-    const lastBrace = trimmed.lastIndexOf('}');
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      candidate = trimmed.slice(firstBrace, lastBrace + 1);
-    }
-  }
-  if (!candidate) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(candidate);
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
-
-function extractQuotedValue(raw: string | undefined, key: string): string | undefined {
-  if (!raw) {
-    return undefined;
-  }
-  const match = QUOTED_VALUE_RE(key).exec(raw);
-  if (!match || !match[1]) {
-    return undefined;
-  }
-  return decodeJsonLikeString(match[1]);
-}
-
-function firstNonEmpty(...candidates: Array<string | undefined>): string | undefined {
-  for (const candidate of candidates) {
-    if (candidate && candidate.trim().length > 0) {
-      return candidate.trim();
-    }
-  }
-  return undefined;
-}
-
-function extractSummaryPayload(raw?: string): ParsedSummaryPayload | null {
-  if (raw) {
-    const summarySectionMatch = raw.match(/\*\*summary_long\*\*\s*:\s*([\s\S]+)/i);
-    if (summarySectionMatch) {
-      const remainder = summarySectionMatch[1];
-      const nextSectionIndex = remainder.search(/\*\*[a-z_]+\*\*\s*:/i);
-      const sectionBody = (nextSectionIndex >= 0 ? remainder.slice(0, nextSectionIndex) : remainder).trim();
-      const cleanedSummary = sectionBody
-        .replace(/^Here\s+is\s+the\s+summary[:：]?\s*/i, '')
-        .trim();
-
-      if (cleanedSummary) {
-        return {
-          summaryLong: cleanedSummary,
-        };
+  const groups = new Map<string, SourceGroup>();
+  for (const cluster of clusters) {
+    for (const source of cluster.sources) {
+      const id = source.id || 'unknown';
+      let group = groups.get(id);
+      if (!group) {
+        group = { id, label: source.name?.trim() || id, clusters: [] };
+        groups.set(id, group);
       }
+      group.url ||= source.siteUrl || source.articleUrl || source.url;
+      group.clusters.push(cluster);
     }
   }
-
-  const parsed = parseStructuredJson(raw);
-  if (parsed) {
-    const summaryCandidates = [
-      typeof parsed.summary === 'string' ? parsed.summary : undefined,
-      typeof parsed.summary_long === 'string' ? parsed.summary_long : undefined,
-      typeof parsed.summaryLong === 'string' ? parsed.summaryLong : undefined,
-    ]
-      .map((value) => value?.trim())
-      .filter((value) => (value ?? '').length > 0);
-
-    return {
-      summaryLong: summaryCandidates[1] ?? summaryCandidates[0],
-    };
-  }
-
-  const summaryLongFallback =
-    extractQuotedValue(raw, 'summary_long') ?? extractQuotedValue(raw, 'summaryLong');
-  if (!summaryLongFallback) {
-    return null;
-  }
-
-  return {
-    summaryLong: summaryLongFallback ?? undefined,
-  };
+  return [...groups.values()].sort((a, b) => a.label.localeCompare(b.label, 'ja'));
 }
 
-const KNOWN_DETAIL_STATUSES: ReadonlyArray<NonNullable<ClusterSummary['detailStatus']>> = [
-  'ready',
-  'stale',
-  'pending',
-  'failed',
-  'partial',
-];
-
-function normaliseDetailStatus(value?: string | null): ClusterSummary['detailStatus'] {
-  if (!value) {
-    return 'partial';
+// Older rows sometimes stored a JSON response or Markdown section in summaryLong.
+function summaryText(raw: string): string {
+  let text = raw.trim();
+  const section = text.match(/\*\*summary_long\*\*\s*:\s*([\s\S]*?)(?=\*\*[a-z_]+\*\*\s*:|$)/i);
+  if (section) text = section[1].trim();
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    try {
+      const data = JSON.parse(text.slice(start, end + 1));
+      for (const value of [data.summary_long, data.summaryLong, data.summary]) {
+        if (typeof value === 'string' && value.trim()) {
+          text = value.trim();
+          break;
+        }
+      }
+    } catch {
+      // Braces in plain text are valid.
+    }
   }
-  const trimmed = value.trim().toLowerCase();
-  return KNOWN_DETAIL_STATUSES.includes(trimmed as NonNullable<ClusterSummary['detailStatus']>)
-    ? (trimmed as ClusterSummary['detailStatus'])
-    : 'partial';
+  text = text.replace(
+    /^Here\s+(?:is|are)\s+the\s+(?:summarized\s+article|summary|summaries|diff\s+points).*?:\s*/i,
+    ''
+  );
+  const japanese = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(line));
+  return japanese.length ? japanese.join('\n') : text;
 }
 
 export function normaliseClusterSummary(cluster: ClusterSummary): ClusterSummary {
-  const rawStatus = typeof cluster.detailStatus === 'string' ? cluster.detailStatus.trim().toLowerCase() : undefined;
-  const detailStatusInitial = normaliseDetailStatus(rawStatus);
-  const hasFailureReason = typeof cluster.detailFailureReason === 'string' && cluster.detailFailureReason.trim().length > 0;
-  const detailStatus = hasFailureReason && detailStatusInitial !== 'ready' && detailStatusInitial !== 'stale'
-    ? 'failed'
-    : detailStatusInitial;
-  const isReadyStatus = detailStatus === 'ready' || detailStatus === 'stale';
-  const payload = extractSummaryPayload(cluster.summaryLong);
-  const legacySummary = (cluster as { summary?: string }).summary;
-
-  const extractJapaneseOrEmpty = (value: string | undefined): string | undefined => {
-    if (!value) {
-      return undefined;
-    }
-    const trimmed = value.trim();
-    if (!trimmed) {
-      return undefined;
-    }
-    const lines = trimmed
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    const japaneseLines = lines.filter((line) => JP_TEXT_RE.test(line));
-    if (japaneseLines.length > 0) {
-      return japaneseLines.join('\n');
-    }
-    return trimmed;
-  };
-
-  const cleanedStoredLong = firstNonEmpty(stripStructuredArtifacts(cluster.summaryLong));
-  const cleanedStoredShort = firstNonEmpty(
-    extractQuotedValue(cluster.summaryLong, 'summary'),
-    stripStructuredArtifacts(legacySummary)
-  );
-
-  const extractedSummaryLong = firstNonEmpty(payload?.summaryLong, payload?.summary);
-
-  const resolvedSummaryLong =
-    isReadyStatus
-      ? extractJapaneseOrEmpty(
-          firstNonEmpty(
-            extractedSummaryLong,
-            cleanedStoredLong,
-            cleanedStoredShort,
-            cluster.summaryLong,
-            legacySummary
-          )
-        ) ?? ''
-      : '';
-
-  const fallbackFailure =
-    resolvedSummaryLong.includes('要約を生成できませんでした') ||
-    resolvedSummaryLong.includes('要約は生成されていません');
-
-  const effectiveDetailStatus = fallbackFailure ? 'failed' : detailStatus;
-  const effectiveSummary = fallbackFailure ? '' : resolvedSummaryLong;
-
-  return {
-    ...cluster,
-    detailStatus: effectiveDetailStatus,
-    summaryLong: effectiveSummary,
-  };
+  const status = cluster.detailStatus ?? 'partial';
+  if (status !== 'ready' && status !== 'stale') {
+    return {
+      ...cluster,
+      detailStatus: cluster.detailFailureReason?.trim() ? 'failed' : status,
+      summaryLong: ''
+    };
+  }
+  const summaryLong = summaryText(cluster.summaryLong ?? '');
+  if (
+    !summaryLong ||
+    summaryLong.includes('要約を生成できませんでした') ||
+    summaryLong.includes('要約は生成されていません')
+  ) {
+    return { ...cluster, detailStatus: 'failed', summaryLong: '' };
+  }
+  return { ...cluster, summaryLong };
 }

@@ -3,80 +3,42 @@ import type { ClusterSummary } from '../types';
 import {
   clusterDetailResponseSchema,
   clusterListResponseSchema,
-  clusterSummarySchema,
-  type ClusterSummarySchema,
+  type ClusterSummarySchema
 } from '../schemas';
 import { ClusterDataError } from '../errors';
 
 // next dev may inherit the deployed endpoint from an existing .env.local.
-const API_BASE_URL = process.env.NODE_ENV === 'development'
-  ? ''
-  : process.env.NEWS_API_BASE_URL || process.env.NEXT_PUBLIC_API_BASE_URL || '';
+const API_BASE_URL =
+  process.env.NODE_ENV === 'development'
+    ? ''
+    : process.env.NEWS_API_BASE_URL || process.env.NEXT_PUBLIC_API_BASE_URL || '';
 
-const CLUSTERS_ENDPOINT =
-  process.env.NEWS_API_CLUSTERS_ENDPOINT ?? '/clusters';
+const CLUSTERS_ENDPOINT = process.env.NEWS_API_CLUSTERS_ENDPOINT ?? '/clusters';
 
 const DEFAULT_REVALIDATE_SECONDS = 300;
 
 export function mapSchemaCluster(cluster: ClusterSummarySchema): ClusterSummary {
-  const {
-    summaryLong,
-    headlineJa,
-    languages,
-    detailStatus,
-    detailRequestedAt,
-    detailReadyAt,
-    detailExpiresAt,
-    detailFailedAt,
-    detailFailureReason,
-    sources,
-    createdAt,
-    updatedAt,
-    ...rest
-  } = cluster;
-
-  const normalisedSummaryLong =
-    typeof summaryLong === 'string' && summaryLong.trim().length > 0
-      ? summaryLong
-      : undefined;
-
-  const resolvedCreatedAt = createdAt ?? updatedAt ?? new Date().toISOString();
-  const resolvedUpdatedAt = updatedAt ?? resolvedCreatedAt;
-
   return {
-    ...rest,
-    summaryLong: normalisedSummaryLong,
-    headlineJa: headlineJa ?? undefined,
-    languages: languages ?? undefined,
-    detailStatus: detailStatus ?? undefined,
-    detailRequestedAt: detailRequestedAt ?? undefined,
-    detailReadyAt: detailReadyAt ?? undefined,
-    detailExpiresAt: detailExpiresAt ?? undefined,
-    detailFailedAt: detailFailedAt ?? undefined,
-    detailFailureReason: detailFailureReason ?? undefined,
-    createdAt: resolvedCreatedAt,
-    updatedAt: resolvedUpdatedAt,
-    sources: sources.map((source) => {
-      const resolvedArticleUrl =
-        ensureStraitsTimesLink(source.articleUrl ?? source.url ?? undefined) ??
-        undefined;
-      const resolvedUrl = resolvedArticleUrl ?? source.url ?? undefined;
+    ...cluster,
+    headlineJa: cluster.headlineJa ?? undefined,
+    summaryLong: cluster.summaryLong?.trim() ? cluster.summaryLong : undefined,
+    createdAt: cluster.createdAt ?? cluster.updatedAt,
+    sources: cluster.sources.map((source) => {
+      const articleUrl = ensureStraitsTimesLink(source.articleUrl ?? source.url);
       return {
         ...source,
-        url: resolvedUrl,
-        articleUrl: resolvedArticleUrl,
-        articleTitle:
-          source.articleTitle ?? (typeof rest.headline === 'string' ? rest.headline : undefined),
-        siteUrl: source.siteUrl ?? undefined,
+        url: articleUrl ?? source.url ?? undefined,
+        articleUrl,
+        articleTitle: source.articleTitle ?? cluster.headline
       };
-    }),
+    })
   };
 }
 
 function buildApiUrl(path: string): string {
   if (!API_BASE_URL) {
     throw new ClusterDataError('API base URL is not configured', [
-      { source: 'api', message: 'API base URL is not configured' },
+      { source: 'api', message: 'API base URL is not configured' }
     ]);
   }
   const base = API_BASE_URL.endsWith('/') ? API_BASE_URL : `${API_BASE_URL}/`;
@@ -94,12 +56,6 @@ export async function fetchClustersViaApi(
   init?: NextFetchInit,
   view?: 'compact'
 ): Promise<ClusterSummary[]> {
-  if (!API_BASE_URL) {
-    throw new ClusterDataError('API base URL is not configured', [
-      { source: 'api', message: 'API base URL is not configured' },
-    ]);
-  }
-
   const endpoint = buildApiUrl(CLUSTERS_ENDPOINT);
   const url = view ? endpoint + (endpoint.includes('?') ? '&' : '?') + 'view=' + view : endpoint;
 
@@ -108,9 +64,9 @@ export async function fetchClustersViaApi(
     ...otherInit,
     headers: {
       Accept: 'application/json',
-      ...(initHeaders ?? {}),
+      ...(initHeaders ?? {})
     },
-    cache: initCache ?? 'no-store',
+    cache: initCache ?? 'no-store'
   };
   if (requestInit.next) {
     delete requestInit.next;
@@ -119,9 +75,7 @@ export async function fetchClustersViaApi(
   const response = await fetch(url, requestInit);
 
   if (!response.ok) {
-    throw new Error(
-      `Failed to fetch clusters: ${response.status} ${response.statusText}`
-    );
+    throw new Error(`Failed to fetch clusters: ${response.status} ${response.statusText}`);
   }
 
   const raw = await response.json();
@@ -130,13 +84,13 @@ export async function fetchClustersViaApi(
     throw new ClusterDataError('記事一覧レスポンスの検証に失敗しました。', [
       {
         source: 'api',
-        message: parsed.error.message,
-      },
+        message: parsed.error.message
+      }
     ]);
   }
 
   const payload = parsed.data;
-  const clusters = Array.isArray(payload) ? payload : payload.clusters ?? [];
+  const clusters = Array.isArray(payload) ? payload : (payload.clusters ?? []);
 
   // A cached response from an older API can still contain headline-only items.
   return clusters.filter((item) => item.bodySource !== 'headline_only').map(mapSchemaCluster);
@@ -146,12 +100,6 @@ export async function fetchClusterDetailViaApi(
   id: string,
   init?: NextFetchInit
 ): Promise<ClusterSummary | null> {
-  if (!API_BASE_URL) {
-    throw new ClusterDataError('API base URL is not configured', [
-      { source: 'api', message: 'API base URL is not configured' },
-    ]);
-  }
-
   const trimmed =
     CLUSTERS_ENDPOINT === '/'
       ? 'clusters'
@@ -164,8 +112,8 @@ export async function fetchClusterDetailViaApi(
     ...init,
     headers: {
       Accept: 'application/json',
-      ...(init?.headers ?? {}),
-    },
+      ...(init?.headers ?? {})
+    }
   };
 
   const isNoStore = requestInit.cache === 'no-store';
@@ -186,9 +134,7 @@ export async function fetchClusterDetailViaApi(
   }
 
   if (!response.ok) {
-    throw new Error(
-      `Failed to fetch cluster ${id}: ${response.status} ${response.statusText}`
-    );
+    throw new Error(`Failed to fetch cluster ${id}: ${response.status} ${response.statusText}`);
   }
 
   if (response.status === 204) {
@@ -205,40 +151,18 @@ export async function fetchClusterDetailViaApi(
     throw new ClusterDataError('記事詳細レスポンスの検証に失敗しました。', [
       {
         source: 'api',
-        message: parsed.error.message,
-      },
+        message: parsed.error.message
+      }
     ]);
   }
 
   const payload = parsed.data;
 
-  if (Array.isArray((payload as { clusters?: ClusterSummary[] }).clusters)) {
-    const list = (payload as { clusters?: ClusterSummary[] }).clusters ?? [];
-    const match = list.find((cluster) => cluster.id === id);
-    return match ? mapSchemaCluster(clusterSummarySchema.parse(match)) : null;
-  }
-
-  if ((payload as { cluster?: ClusterSummary | null }).cluster !== undefined) {
-    const cluster = (payload as { cluster?: ClusterSummary | null }).cluster;
-    return cluster ? mapSchemaCluster(clusterSummarySchema.parse(cluster)) : null;
-  }
-
-  if ((payload as { data?: ClusterSummary | null }).data !== undefined) {
-    const cluster = (payload as { data?: ClusterSummary | null }).data;
-    return cluster ? mapSchemaCluster(clusterSummarySchema.parse(cluster)) : null;
-  }
-
-  if ((payload as ClusterSummarySchema).id) {
-    return mapSchemaCluster(clusterSummarySchema.parse(payload as ClusterSummarySchema));
-  }
-
-  return null;
+  return payload ? mapSchemaCluster(payload) : null;
 }
 
-export async function fetchClusterDetailFreshViaApi(
-  id: string
-): Promise<ClusterSummary | null> {
+export async function fetchClusterDetailFreshViaApi(id: string): Promise<ClusterSummary | null> {
   return fetchClusterDetailViaApi(id, {
-    cache: 'no-store',
+    cache: 'no-store'
   });
 }

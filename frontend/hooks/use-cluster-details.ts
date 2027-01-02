@@ -2,7 +2,12 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { normaliseClusterSummary } from '../lib/cluster-helpers';
-import { recentSummaries, rememberSummary, requestDetail, watchSummary } from '../lib/summary-requests';
+import {
+  recentSummaries,
+  rememberSummary,
+  requestDetail,
+  watchSummary
+} from '../lib/summary-requests';
 import type { ClusterSummary } from '../lib/types';
 
 function pending(article: ClusterSummary): ClusterSummary {
@@ -11,8 +16,13 @@ function pending(article: ClusterSummary): ClusterSummary {
 
 function keepLocal(local: ClusterSummary, fresh: ClusterSummary) {
   if (local.detailStatus === 'pending' && fresh.detailStatus === 'partial') return true;
-  if (local.detailStatus === 'ready' && (fresh.detailStatus === 'pending' || fresh.detailStatus === 'partial')) {
-    return !fresh.detailRequestedAt || Date.parse(fresh.detailRequestedAt) <= Date.parse(local.updatedAt);
+  if (
+    local.detailStatus === 'ready' &&
+    (fresh.detailStatus === 'pending' || fresh.detailStatus === 'partial')
+  ) {
+    return (
+      !fresh.detailRequestedAt || Date.parse(fresh.detailRequestedAt) <= Date.parse(local.updatedAt)
+    );
   }
   return Date.parse(fresh.updatedAt) < Date.parse(local.updatedAt);
 }
@@ -47,24 +57,32 @@ export function useClusterDetails(clusters: ClusterSummary[]) {
     setClusterDetails((prev) => ({ ...prev, [article.id]: article }));
   }, []);
 
-  const ensureDetailSummary = useCallback(async (cluster: ClusterSummary) => {
-    const { id, detailStatus } = cluster;
-    if (cluster.bodySource === 'headline_only' || starting.current.has(id) ||
-        detailStatus === 'pending' || detailStatus === 'ready') return;
-    starting.current.add(id);
-    rememberSummary(id);
-    update(pending(cluster));
-    try {
-      // Next dev compiles the API route on the first click.
-      const timeout = process.env.NODE_ENV === 'development' ? 60000 : 15000;
-      const result = await requestDetail(id, 'POST', AbortSignal.timeout(timeout));
-      update(result ?? { ...cluster, detailStatus: 'failed', detailFailureReason: 'expired' });
-    } catch {
-      update({ ...cluster, detailStatus: 'failed', detailFailureReason: 'request_failed' });
-    } finally {
-      starting.current.delete(id);
-    }
-  }, [update]);
+  const ensureDetailSummary = useCallback(
+    async (cluster: ClusterSummary) => {
+      const { id, detailStatus } = cluster;
+      if (
+        cluster.bodySource === 'headline_only' ||
+        starting.current.has(id) ||
+        detailStatus === 'pending' ||
+        detailStatus === 'ready'
+      )
+        return;
+      starting.current.add(id);
+      rememberSummary(id);
+      update(pending(cluster));
+      try {
+        // Next dev compiles the API route on the first click.
+        const timeout = process.env.NODE_ENV === 'development' ? 60000 : 15000;
+        const result = await requestDetail(id, 'POST', AbortSignal.timeout(timeout));
+        update(result ?? { ...cluster, detailStatus: 'failed', detailFailureReason: 'expired' });
+      } catch {
+        update({ ...cluster, detailStatus: 'failed', detailFailureReason: 'request_failed' });
+      } finally {
+        starting.current.delete(id);
+      }
+    },
+    [update]
+  );
 
   // Each article owns its timer. Changing dialogs, filters or the list must
   // neither cancel another request nor reset its retry budget.
@@ -93,20 +111,9 @@ export function useClusterDetails(clusters: ClusterSummary[]) {
     };
   }, []);
 
-  const getDetailState = useCallback((cluster: ClusterSummary) => {
-    const resolved = clusterDetails[cluster.id] ?? cluster;
-    const summary = (resolved.summaryLong ?? '').trim();
-    const detailStatus = resolved.detailStatus ?? 'partial';
-    const hasSummary = summary.length > 0 && (detailStatus === 'ready' || detailStatus === 'stale');
-    return {
-      summary,
-      detailStatus,
-      hasSummary,
-      isError: detailStatus === 'failed',
-      isGenerating: detailStatus === 'pending',
-      failureReason: resolved.detailFailureReason,
-    };
-  }, [clusterDetails]);
-
-  return { normalisedClusters, clusterDetails, ensureDetailSummary, getDetailState };
+  const articles = useMemo(
+    () => normalisedClusters.map((item) => clusterDetails[item.id] ?? item),
+    [normalisedClusters, clusterDetails]
+  );
+  return { articles, ensureDetailSummary };
 }

@@ -9,11 +9,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 class _HTMLTextExtractor(HTMLParser):
-    """
-    フィード内の HTML をプレーンテキストへ変換する簡易パーサ。
-    script/style など本文に無関係なタグはスキップし、取得したテキスト
-    から過剰な空白を圧縮する。
-    """
+    """Extract visible text from feed HTML and preserve block boundaries."""
 
     _SKIP_TAGS = {"script", "style", "noscript"}
     _BLOCK_TAGS = {
@@ -67,9 +63,7 @@ class _HTMLTextExtractor(HTMLParser):
 
 
 def html_to_text(payload: str) -> str:
-    """
-    HTML をプレーンテキストへ変換する。本文を取得できない場合は空文字を返す。
-    """
+    """Return plain text or an empty string if HTML extraction fails."""
     if "<" not in payload or ">" not in payload:
         return payload
 
@@ -84,7 +78,7 @@ def html_to_text(payload: str) -> str:
     if not text:
         return ""
 
-    # 空白を整理して読みやすくする。
+    # Collapse extra whitespace while preserving paragraph breaks.
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"[ \f\r\v]+", " ", text)
     text = re.sub(r"[ \t]*\n[ \t]*", "\n", text)

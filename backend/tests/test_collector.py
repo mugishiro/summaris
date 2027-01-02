@@ -159,3 +159,12 @@ def test_images_and_copies_of_headline_are_not_article_text(monkeypatch, excerpt
                                          "rss_excerpt": excerpt}})
     assert result["metrics"]["body_unavailable"] == 403
     assert "article_body" not in result
+
+
+def test_archive_miss_uses_same_atom_entry_as_dispatcher(monkeypatch):
+    data = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+        <link rel="self" href="https://example.org/feed" />
+        <link href="https://example.org/story?utm_source=publisher" />
+        <summary>Article excerpt</summary></entry></feed>'''
+    monkeypatch.setattr(collector, "_request_with_retry", lambda *a, **k: (data, None))
+    assert collector._fetch_feed_entry_text("https://example.org/feed", "https://example.org/story") == "Article excerpt"

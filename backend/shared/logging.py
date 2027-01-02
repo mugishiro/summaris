@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
 
 
 def get_logger(name: str, level: int = logging.INFO, *, extra_handlers: list[logging.Handler] | None = None) -> logging.Logger:
